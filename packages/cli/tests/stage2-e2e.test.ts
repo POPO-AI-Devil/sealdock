@@ -179,6 +179,21 @@ async function loginSession(
   return { cookieHeader, csrfToken: body.data.csrfToken };
 }
 
+function resolveTestWebDistDir(root: string): string {
+  const builtDist = path.resolve(process.cwd(), "packages/web/dist");
+  if (fs.existsSync(path.join(builtDist, "index.html"))) {
+    return builtDist;
+  }
+  // When `vitest run` executes before `npm run build` (e.g. in CI), stage the real
+  // `packages/web/index.html` into a temporary dist directory so CSP hash verification
+  // still runs against the exact production inline script.
+  const fallbackDist = path.join(root, "web-dist");
+  fs.mkdirSync(fallbackDist, { recursive: true });
+  const sourceIndex = path.resolve(process.cwd(), "packages/web/index.html");
+  fs.copyFileSync(sourceIndex, path.join(fallbackDist, "index.html"));
+  return fallbackDist;
+}
+
 function makeLocalDaemonConfig(root: string, sockDir: string): LocalRuntimeConfig {
   const cfg = resolveRuntimeConfig({
     mode: "local",
@@ -187,7 +202,7 @@ function makeLocalDaemonConfig(root: string, sockDir: string): LocalRuntimeConfi
     dataDir: path.join(root, "data"),
     keyDir: path.join(root, "keys"),
     socketPath: path.join(sockDir, "sd.sock"),
-    webDistDir: path.resolve(process.cwd(), "packages/web/dist"),
+    webDistDir: resolveTestWebDistDir(root),
   });
   if (cfg.mode !== "local") {
     throw new Error("Expected local config");
@@ -1229,11 +1244,12 @@ describe("4. Stage 2 E2E: HTTP Security Smoke, CSP Hash, Traversal, Demo & Onlin
   });
 
   it("isolates SEALDOCK_MODE=demo: 200 on UI & /api/status, strict 403 on all write & sensitive endpoints", async () => {
+    const root = makeTempDir();
     const demoCfg = resolveRuntimeConfig({
       mode: "demo",
       host: "127.0.0.1",
       port: 0,
-      webDistDir: path.resolve(process.cwd(), "packages/web/dist"),
+      webDistDir: resolveTestWebDistDir(root),
     });
     const server = new SealdockHttpServer({ config: demoCfg });
     await server.listen();
