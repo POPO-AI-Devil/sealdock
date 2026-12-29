@@ -1,9 +1,27 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN" data-sd-theme="mono-light">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Sealdock</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Sealdock — MCP 凭证保险箱与高危审批防火墙</title>
+    <script>
+      (function () {
+        try {
+          var saved = window.localStorage.getItem("sealdock.theme");
+          if (saved === "graphite-dark" || saved === "mono-light") {
+            document.documentElement.setAttribute("data-sd-theme", saved);
+          } else if (
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches
+          ) {
+            document.documentElement.setAttribute("data-sd-theme", "graphite-dark");
+          }
+        } catch (_e) {
+          /* ignore storage restrictions */
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
