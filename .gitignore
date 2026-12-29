@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Coverage & test artifacts
+coverage/
+.vitest/
+
+# Local runtime state & secrets (never commit)
+.sealdock/
+data/
+keys/
+secrets/
+*.db
+*.db-shm
+*.db-wal
+*.key
+*.pem
+.env
+.env.*
+!.env.example
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
