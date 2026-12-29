@@ -23,6 +23,7 @@ import {
 } from "./card-formatter.js";
 import {
   DEFAULT_BARK_SERVER_URL,
+  collectChannelSecrets,
   sanitizeChannelError,
   validateOutboundHttpsUrl,
   type BarkChannelConfig,
@@ -39,6 +40,20 @@ import { TelegramApprovalAdapter } from "./telegram-adapter.js";
 export const DEFAULT_NOTIFIER_TIMEOUT_MS = 8_000;
 export const DEFAULT_NOTIFIER_MAX_RESPONSE_BYTES = 64 * 1024;
 export const DEFAULT_WEBHOOK_MAX_SKEW_SEC = 300;
+export const MAX_ALLOWED_SKEW_SEC = 3600;
+
+function normalizeMaxSkewSec(raw: number | undefined): number {
+  if (
+    raw === undefined ||
+    typeof raw !== "number" ||
+    !Number.isFinite(raw) ||
+    raw <= 0 ||
+    raw > MAX_ALLOWED_SKEW_SEC
+  ) {
+    return DEFAULT_WEBHOOK_MAX_SKEW_SEC;
+  }
+  return raw;
+}
 
 const SAFE_APPROVAL_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._:-]{12,512}$/;
@@ -160,7 +175,10 @@ export function buildWebApprovalLink(
 
 /**
  * Verifies a Sealdock outbound webhook HMAC-SHA256 signature (`sha256=<hex>`)
- * over `${timestamp}.${rawBody}` using `crypto.timingSafeEqual` and replay window check.
+ * over `${timestamp}.${rawBody}` using `crypto.timingSafeEqual` and a bounded
+ * replay window (`maxSkewSec`, clamped/fallback to 300s on invalid values).
+ * Callers requiring strict single-use replay protection within the skew window
+ * should additionally track seen `nonce` values in a short-lived replay cache.
  */
 export function verifyWebhookSignature(
   rawBody: string,
@@ -186,7 +204,7 @@ export function verifyWebhookSignature(
   }
 
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
-  const maxSkewSec = options.maxSkewSec ?? DEFAULT_WEBHOOK_MAX_SKEW_SEC;
+  const maxSkewSec = normalizeMaxSkewSec(options.maxSkewSec);
   if (Math.abs(nowSec - timestampSec) > maxSkewSec) {
     return { valid: false, reason: "timestamp_out_of_window" };
   }
@@ -249,7 +267,7 @@ export function verifyFeishuCallbackSignature(params: {
   }
   const timestampSec = Number(tsStr);
   const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
-  const maxSkewSec = params.maxSkewSec ?? DEFAULT_WEBHOOK_MAX_SKEW_SEC;
+  const maxSkewSec = normalizeMaxSkewSec(params.maxSkewSec);
   if (Math.abs(nowSec - timestampSec) > maxSkewSec) {
     return { valid: false, reason: "timestamp_out_of_window" };
   }
@@ -363,49 +381,86 @@ export class ApprovalNotifier {
 
   /**
    * Dispatches an approval notification across all enabled channels (or an explicit list)
-   * using `Promise.allSettled` for strict failure isolation.
+   * using `Promise.allSettled` for strict failure isolation. Corrupted/undecryptable rows
+   * are isolated as individual failed channel results and never block healthy channels.
    */
   public async dispatchApproval(
     approval: ApprovalCardInput,
     channelsOverride?: readonly DecryptedApprovalChannel[]
   ): Promise<DispatchApprovalResult> {
-    const channels =
-      channelsOverride ??
-      (this.channelService
-        ? this.channelService.listEnabledDecryptedChannels()
-        : []);
+    const preFailedResults: ChannelDeliveryResult[] = [];
+    let activeChannels: DecryptedApprovalChannel[] = [];
 
-    const activeChannels = channels.filter((ch) => ch.enabled);
+    if (channelsOverride) {
+      activeChannels = channelsOverride.filter((ch) => ch.enabled);
+    } else if (this.channelService) {
+      const loaded = this.channelService.listEnabledChannelsForDispatch();
+      for (const entry of loaded) {
+        if (entry.ok) {
+          if (entry.channel.enabled) {
+            activeChannels.push(entry.channel);
+          }
+        } else {
+          preFailedResults.push({
+            channelId: entry.channelId,
+            channelName: entry.channelName,
+            provider: entry.provider,
+            ok: false,
+            error: entry.error,
+            durationMs: 0,
+          });
+        }
+      }
+    }
+
     const settled = await Promise.allSettled(
       activeChannels.map((channel) => this.sendToChannel(approval, channel))
     );
 
-    const results: ChannelDeliveryResult[] = settled.map((outcome, index) => {
-      const ch = activeChannels[index]!;
-      if (outcome.status === "fulfilled") {
-        return outcome.value;
+    const dispatchedResults: ChannelDeliveryResult[] = settled.map(
+      (outcome, index) => {
+        const ch = activeChannels[index]!;
+        if (outcome.status === "fulfilled") {
+          return outcome.value;
+        }
+        const rawErr =
+          outcome.reason instanceof Error
+            ? outcome.reason.message
+            : String(outcome.reason);
+        const secrets = collectChannelSecrets(ch.provider, ch.config);
+        return {
+          channelId: ch.id,
+          channelName: ch.name,
+          provider: ch.provider,
+          ok: false,
+          error: sanitizeChannelError(rawErr, secrets),
+          durationMs: 0,
+        };
       }
-      const rawErr =
-        outcome.reason instanceof Error
-          ? outcome.reason.message
-          : String(outcome.reason);
-      return {
-        channelId: ch.id,
-        channelName: ch.name,
-        provider: ch.provider,
-        ok: false,
-        error: sanitizeChannelError(rawErr),
-        durationMs: 0,
-      };
-    });
+    );
+
+    const results: ChannelDeliveryResult[] = [
+      ...preFailedResults,
+      ...dispatchedResults,
+    ];
 
     if (this.channelService) {
+      const secretsById = new Map<string, string[]>();
+      for (const ch of activeChannels) {
+        secretsById.set(ch.id, collectChannelSecrets(ch.provider, ch.config));
+      }
       for (const result of results) {
-        this.channelService.recordChannelStatus(
-          result.channelId,
-          result.ok,
-          result.error
-        );
+        try {
+          this.channelService.recordChannelStatus(
+            result.channelId,
+            result.ok,
+            result.error,
+            Date.now(),
+            secretsById.get(result.channelId) ?? []
+          );
+        } catch {
+          // Isolate status persistence failures so dispatch always returns complete report
+        }
       }
     }
 
@@ -488,7 +543,7 @@ export class ApprovalNotifier {
               channel,
               startedAt,
               res.status,
-              appError ?? `HTTP ${res.status} ${res.body.slice(0, 120)}`
+              appError ?? `Feishu HTTP ${res.status}`
             );
           }
           return this.okResult(channel, startedAt, res.status);
@@ -502,19 +557,35 @@ export class ApprovalNotifier {
             level: cfg.level,
             url: reviewUrl,
           });
-          const pushUrl = `${(cfg.serverUrl ?? DEFAULT_BARK_SERVER_URL).replace(/\/+$/, "")}/push`;
+          const rawBase = cfg.serverUrl ?? DEFAULT_BARK_SERVER_URL;
+          const validatedBase = validateOutboundHttpsUrl(rawBase, {
+            allowLocalhostLoopback: false,
+          });
+          if (validatedBase.search || validatedBase.hash) {
+            return this.failResult(
+              channel,
+              startedAt,
+              undefined,
+              "Bark serverUrl must not contain query parameters or fragments"
+            );
+          }
+          const normalizedBase = `${validatedBase.origin}${validatedBase.pathname.replace(/\/+$/, "")}/`;
+          const pushUrl = new URL("push", normalizedBase).toString();
           const body = JSON.stringify({
             device_key: cfg.deviceKey,
             ...barkPayload,
             ...(cfg.sound ? { sound: cfg.sound } : {}),
           });
           const res = await this.postJson(pushUrl, body);
+          const barkCode = extractNumericErrorCode(res.body, ["code"]);
           if (!res.ok) {
+            const codeHint =
+              barkCode !== null ? ` (code ${barkCode})` : "";
             return this.failResult(
               channel,
               startedAt,
               res.status,
-              `Bark HTTP ${res.status}: ${res.body.slice(0, 120)}`
+              `Bark HTTP ${res.status}${codeHint}`
             );
           }
           return this.okResult(channel, startedAt, res.status);
@@ -534,7 +605,7 @@ export class ApprovalNotifier {
               channel,
               startedAt,
               res.status,
-              appError ?? `WeCom HTTP ${res.status}: ${res.body.slice(0, 120)}`
+              appError ?? `WeCom HTTP ${res.status}`
             );
           }
           return this.okResult(channel, startedAt, res.status);
@@ -553,7 +624,7 @@ export class ApprovalNotifier {
               channel,
               startedAt,
               res.status,
-              `Slack HTTP ${res.status}: ${res.body.slice(0, 120)}`
+              `Slack HTTP ${res.status}`
             );
           }
           return this.okResult(channel, startedAt, res.status);
@@ -577,7 +648,7 @@ export class ApprovalNotifier {
               channel,
               startedAt,
               res.status,
-              `Webhook HTTP ${res.status}: ${res.body.slice(0, 120)}`
+              `Webhook HTTP ${res.status}`
             );
           }
           return this.okResult(channel, startedAt, res.status);
@@ -632,48 +703,50 @@ export class ApprovalNotifier {
     statusCode: number | undefined,
     rawError: string
   ): ChannelDeliveryResult {
+    const secrets = collectChannelSecrets(channel.provider, channel.config);
     return {
       channelId: channel.id,
       channelName: channel.name,
       provider: channel.provider,
       ok: false,
       ...(statusCode !== undefined ? { statusCode } : {}),
-      error: sanitizeChannelError(rawError),
+      error: sanitizeChannelError(rawError, secrets),
       durationMs: Date.now() - startedAt,
     };
   }
 }
 
-function checkFeishuResponseError(res: PinnedHttpsResponse): string | null {
-  if (!res.body) return null;
+function extractNumericErrorCode(
+  body: string,
+  keys: readonly string[]
+): number | null {
+  if (!body) return null;
   try {
-    const parsed = JSON.parse(res.body) as {
-      code?: number;
-      StatusCode?: number;
-      msg?: string;
-    };
-    const code = parsed.code ?? parsed.StatusCode;
-    if (typeof code === "number" && code !== 0) {
-      return `Feishu error code ${code}: ${parsed.msg ?? "unknown"}`;
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    for (const key of keys) {
+      const val = parsed[key];
+      if (typeof val === "number" && Number.isFinite(val)) {
+        return val;
+      }
     }
   } catch {
-    // Non-JSON response handled by HTTP status check
+    // Ignore non-JSON bodies
+  }
+  return null;
+}
+
+function checkFeishuResponseError(res: PinnedHttpsResponse): string | null {
+  const code = extractNumericErrorCode(res.body, ["code", "StatusCode"]);
+  if (code !== null && code !== 0) {
+    return `Feishu error code ${code}`;
   }
   return null;
 }
 
 function checkWeComResponseError(res: PinnedHttpsResponse): string | null {
-  if (!res.body) return null;
-  try {
-    const parsed = JSON.parse(res.body) as {
-      errcode?: number;
-      errmsg?: string;
-    };
-    if (typeof parsed.errcode === "number" && parsed.errcode !== 0) {
-      return `WeCom errcode ${parsed.errcode}: ${parsed.errmsg ?? "unknown"}`;
-    }
-  } catch {
-    // Non-JSON response handled by HTTP status check
+  const errcode = extractNumericErrorCode(res.body, ["errcode"]);
+  if (errcode !== null && errcode !== 0) {
+    return `WeCom error code ${errcode}`;
   }
   return null;
 }

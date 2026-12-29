@@ -8,6 +8,7 @@ import {
   decryptEnvelope,
   deriveSubKey,
   encryptEnvelope,
+  parseStrictPublicUrl,
   resolveAndValidateHttpsUrl,
   sanitizeDisplayText,
   type DnsLookupFn,
@@ -33,6 +34,8 @@ const FORBIDDEN_CUSTOM_HEADERS = new Set([
 
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 const SAFE_CHANNEL_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const TELEGRAM_BOT_TOKEN_RE = /^\d{5,15}:[A-Za-z0-9_-]{30,64}$/;
+const TELEGRAM_NUMERIC_ID_RE = /^-?\d{1,20}$/;
 
 export interface ValidateOutboundHttpsUrlOptions {
   /**
@@ -99,20 +102,64 @@ const StrictOutboundUrlSchema = z
     return raw;
   });
 
-const OptionalStrictOutboundUrlSchema = StrictOutboundUrlSchema.optional();
+const OptionalStrictPublicOriginSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .transform((raw) => parseStrictPublicUrl(raw).origin)
+  .optional();
+
+const StrictBarkServerUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .transform((raw) => {
+    const parsed = validateOutboundHttpsUrl(raw, {
+      allowLocalhostLoopback: false,
+    });
+    if (parsed.search || parsed.hash) {
+      throw new Error(
+        "Bark serverUrl must not contain query parameters (?) or fragments (#)."
+      );
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    return cleanPath ? `${parsed.origin}${cleanPath}` : parsed.origin;
+  });
 
 export const TelegramChannelConfigSchema = z.object({
-  botToken: z.string().trim().min(10).max(256),
+  botToken: z
+    .string()
+    .trim()
+    .regex(
+      TELEGRAM_BOT_TOKEN_RE,
+      "Invalid Telegram botToken format (expected <digits>:<token>)."
+    ),
   boundChatId: z
-    .union([z.string().trim().min(1).max(64), z.number().int()])
-    .transform((v) => String(v)),
+    .union([z.string().trim(), z.number().int()])
+    .transform((v) => String(v))
+    .pipe(
+      z
+        .string()
+        .regex(
+          TELEGRAM_NUMERIC_ID_RE,
+          "boundChatId must be a numeric Telegram chat ID."
+        )
+    ),
   boundUserId: z
-    .union([z.string().trim().min(1).max(64), z.number().int()])
-    .transform((v) => String(v)),
+    .union([z.string().trim(), z.number().int()])
+    .transform((v) => String(v))
+    .pipe(
+      z
+        .string()
+        .regex(
+          TELEGRAM_NUMERIC_ID_RE,
+          "boundUserId must be a numeric Telegram user ID."
+        )
+    ),
   apiBaseUrl: StrictOutboundUrlSchema.optional().default(
     DEFAULT_TELEGRAM_API_BASE_URL
   ),
-  publicBaseUrl: OptionalStrictOutboundUrlSchema,
+  publicBaseUrl: OptionalStrictPublicOriginSchema,
 });
 export type TelegramChannelConfig = z.output<
   typeof TelegramChannelConfigSchema
@@ -123,12 +170,12 @@ export const FeishuChannelConfigSchema = z.object({
   signingSecret: z.string().trim().min(1).max(256).optional(),
   encryptKey: z.string().trim().min(1).max(256).optional(),
   allowedOpenIds: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
-  publicBaseUrl: OptionalStrictOutboundUrlSchema,
+  publicBaseUrl: OptionalStrictPublicOriginSchema,
 });
 export type FeishuChannelConfig = z.output<typeof FeishuChannelConfigSchema>;
 
 export const BarkChannelConfigSchema = z.object({
-  serverUrl: StrictOutboundUrlSchema.optional().default(
+  serverUrl: StrictBarkServerUrlSchema.optional().default(
     DEFAULT_BARK_SERVER_URL
   ),
   deviceKey: z.string().trim().min(4).max(256),
@@ -138,19 +185,19 @@ export const BarkChannelConfigSchema = z.object({
     .enum(["active", "timeSensitive", "passive", "critical"])
     .optional()
     .default("timeSensitive"),
-  publicBaseUrl: OptionalStrictOutboundUrlSchema,
+  publicBaseUrl: OptionalStrictPublicOriginSchema,
 });
 export type BarkChannelConfig = z.output<typeof BarkChannelConfigSchema>;
 
 export const WeComChannelConfigSchema = z.object({
   webhookUrl: StrictOutboundUrlSchema,
-  publicBaseUrl: OptionalStrictOutboundUrlSchema,
+  publicBaseUrl: OptionalStrictPublicOriginSchema,
 });
 export type WeComChannelConfig = z.output<typeof WeComChannelConfigSchema>;
 
 export const SlackChannelConfigSchema = z.object({
   webhookUrl: StrictOutboundUrlSchema,
-  publicBaseUrl: OptionalStrictOutboundUrlSchema,
+  publicBaseUrl: OptionalStrictPublicOriginSchema,
 });
 export type SlackChannelConfig = z.output<typeof SlackChannelConfigSchema>;
 
@@ -176,7 +223,7 @@ export const WebhookChannelConfigSchema = z.object({
       },
       { message: "Invalid or forbidden custom webhook header." }
     ),
-  publicBaseUrl: OptionalStrictOutboundUrlSchema,
+  publicBaseUrl: OptionalStrictPublicOriginSchema,
 });
 export type WebhookChannelConfig = z.output<typeof WebhookChannelConfigSchema>;
 
@@ -264,6 +311,16 @@ interface StoredChannelStatus {
   lastAttemptAt: number | null;
 }
 
+export type DispatchChannelLoadEntry =
+  | { ok: true; channel: DecryptedApprovalChannel }
+  | {
+      ok: false;
+      channelId: string;
+      channelName: string;
+      provider: ApprovalChannelProvider;
+      error: string;
+    };
+
 export function buildChannelAad(
   id: string,
   provider: ApprovalChannelProvider
@@ -271,15 +328,17 @@ export function buildChannelAad(
   return `sealdock:v1:channel:${id}:${provider}`;
 }
 
+/**
+ * Masks secret tokens/keys for display previews.
+ * Secrets shorter than 24 characters are completely masked; longer secrets expose
+ * only the trailing 4 characters.
+ */
 export function maskChannelSecret(secret: string): string {
   const trimmed = secret.trim();
-  if (trimmed.length <= 8) {
+  if (trimmed.length < 24) {
     return "****";
   }
-  if (trimmed.length <= 16) {
-    return `${trimmed.slice(0, 2)}****${trimmed.slice(-2)}`;
-  }
-  return `${trimmed.slice(0, 4)}****${trimmed.slice(-4)}`;
+  return `****${trimmed.slice(-4)}`;
 }
 
 export function maskChannelUrl(rawUrl: string): string {
@@ -293,23 +352,137 @@ export function maskChannelUrl(rawUrl: string): string {
 }
 
 /**
- * Truncates and scrubs sensitive tokens, URL paths/query keys, and control characters
+ * Collects all sensitive credential values from a decrypted channel configuration
+ * so error handlers can scrub exact secret substrings before persisting `last_error`.
+ */
+export function collectChannelSecrets(
+  provider: ApprovalChannelProvider,
+  config: AnyChannelConfig
+): string[] {
+  const secrets: string[] = [];
+  const add = (value: string | undefined): void => {
+    if (value && value.trim().length >= 4) {
+      secrets.push(value.trim());
+    }
+  };
+  const addUrlSecrets = (rawUrl: string | undefined): void => {
+    if (!rawUrl) return;
+    add(rawUrl);
+    try {
+      const u = new URL(rawUrl);
+      if (u.pathname && u.pathname !== "/") {
+        add(u.pathname);
+        for (const seg of u.pathname.split("/")) {
+          if (seg.length >= 6) {
+            add(seg);
+          }
+        }
+      }
+      if (u.search) {
+        add(u.search);
+        for (const [, val] of u.searchParams.entries()) {
+          if (val.length >= 4) {
+            add(val);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  };
+
+  switch (provider) {
+    case "telegram": {
+      const cfg = config as TelegramChannelConfig;
+      add(cfg.botToken);
+      break;
+    }
+    case "feishu": {
+      const cfg = config as FeishuChannelConfig;
+      addUrlSecrets(cfg.webhookUrl);
+      add(cfg.signingSecret);
+      add(cfg.encryptKey);
+      break;
+    }
+    case "bark": {
+      const cfg = config as BarkChannelConfig;
+      add(cfg.deviceKey);
+      break;
+    }
+    case "wecom": {
+      const cfg = config as WeComChannelConfig;
+      addUrlSecrets(cfg.webhookUrl);
+      break;
+    }
+    case "slack": {
+      const cfg = config as SlackChannelConfig;
+      addUrlSecrets(cfg.webhookUrl);
+      break;
+    }
+    case "webhook": {
+      const cfg = config as WebhookChannelConfig;
+      addUrlSecrets(cfg.url);
+      add(cfg.signingSecret);
+      if (cfg.customHeaders) {
+        for (const val of Object.values(cfg.customHeaders)) {
+          add(val);
+        }
+      }
+      break;
+    }
+  }
+  return secrets;
+}
+
+/**
+ * Truncates and scrubs sensitive tokens, URL paths/query keys/userinfo (including IPv6
+ * literals), bare Telegram tokens, known channel secrets, and control characters
  * from channel error messages before persisting them to `approval_channels.last_error`.
  */
-export function sanitizeChannelError(rawError: string): string {
+export function sanitizeChannelError(
+  rawError: string,
+  knownSecrets: readonly string[] = []
+): string {
   let cleaned = rawError;
-  // Scrub Telegram bot tokens in URLs or plain text
-  cleaned = cleaned.replace(/bot\d+:[A-Za-z0-9_-]+/gi, "bot[REDACTED]");
-  // Scrub URL paths & query strings that may carry webhook tokens / Bark keys
-  cleaned = cleaned.replace(
-    /https?:\/\/([A-Za-z0-9.-]+(?::\d+)?)(\/[^\s"'<>]*)?/gi,
-    "https://$1/[REDACTED]"
-  );
-  // Scrub Bearer/Authorization tokens
+
+  // 1. Exact replacement of known channel secrets (longest first to avoid partial leftovers)
+  const orderedSecrets = [...knownSecrets]
+    .filter((s) => s.length >= 4)
+    .sort((a, b) => b.length - a.length);
+  for (const secret of orderedSecrets) {
+    if (cleaned.includes(secret)) {
+      cleaned = cleaned.split(secret).join("[REDACTED]");
+    }
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret && cleaned.includes(encoded)) {
+      cleaned = cleaned.split(encoded).join("[REDACTED]");
+    }
+  }
+
+  // 2. Scrub Telegram bot tokens (with or without `bot` prefix)
+  cleaned = cleaned.replace(/\bbot\d{5,15}:[A-Za-z0-9_-]{20,}\b/gi, "bot[REDACTED]");
+  cleaned = cleaned.replace(/\b\d{5,15}:[A-Za-z0-9_-]{30,}\b/g, "[REDACTED]");
+
+  // 3. Scrub full URLs (including userinfo, IPv6 literals, path, query, fragment)
+  cleaned = cleaned.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+    try {
+      const parsed = new URL(match);
+      return `${parsed.protocol}//${parsed.host}/[REDACTED]`;
+    } catch {
+      return "[REDACTED_URL]";
+    }
+  });
+
+  // 4. Scrub Bearer/Authorization and HITL web tokens
   cleaned = cleaned.replace(
     /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
     "Bearer [REDACTED]"
   );
+  cleaned = cleaned.replace(
+    /\bw1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
+    "[REDACTED_TOKEN]"
+  );
+
   return sanitizeDisplayText(cleaned, {
     maxLength: MAX_CHANNEL_ERROR_LENGTH,
     preserveNewlines: false,
@@ -628,9 +801,31 @@ export class ChannelService {
     return this.rowToDecrypted(row);
   }
 
+  /**
+   * Lists enabled decrypted channels, isolating any corrupted/undecryptable rows
+   * so one damaged row never blocks healthy channels.
+   */
   public listEnabledDecryptedChannels(
     provider?: ApprovalChannelProvider
   ): DecryptedApprovalChannel[] {
+    const entries = this.listEnabledChannelsForDispatch(provider);
+    const out: DecryptedApprovalChannel[] = [];
+    for (const entry of entries) {
+      if (entry.ok) {
+        out.push(entry.channel);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Loads all enabled channels with per-row fault isolation for multi-channel dispatch.
+   * Corrupted or undecryptable rows are returned as `{ ok: false, ... }` entries rather
+   * than throwing and blocking healthy channels.
+   */
+  public listEnabledChannelsForDispatch(
+    provider?: ApprovalChannelProvider
+  ): DispatchChannelLoadEntry[] {
     const rows = (
       provider
         ? this.sqlite
@@ -647,19 +842,48 @@ export class ChannelService {
             .all()
     ) as ChannelRow[];
 
-    return rows.map((row) => this.rowToDecrypted(row));
+    const results: DispatchChannelLoadEntry[] = [];
+    for (const row of rows) {
+      const parsedProvider = ApprovalChannelProviderSchema.safeParse(
+        row.provider
+      );
+      if (!parsedProvider.success) {
+        results.push({
+          ok: false,
+          channelId: row.id,
+          channelName: row.name,
+          provider: "webhook",
+          error: "config decrypt failed",
+        });
+        continue;
+      }
+      try {
+        results.push({ ok: true, channel: this.rowToDecrypted(row) });
+      } catch {
+        results.push({
+          ok: false,
+          channelId: row.id,
+          channelName: row.name,
+          provider: parsedProvider.data,
+          error: "config decrypt failed",
+        });
+      }
+    }
+    return results;
   }
 
   /**
    * Records the outcome of a channel delivery attempt.
    * On failure, preserves the previous `lastSuccessAt` timestamp while storing a
-   * truncated, redacted error message in `last_error`.
+   * truncated, redacted error message in `last_error`. Does not mutate `updated_at`
+   * so channel configuration modification order stays stable.
    */
   public recordChannelStatus(
     id: string,
     ok: boolean,
     errorMsg?: string,
-    now = Date.now()
+    now = Date.now(),
+    knownSecrets: readonly string[] = []
   ): ApprovalChannelSummary | null {
     const existing = this.sqlite
       .prepare(
@@ -687,15 +911,18 @@ export class ChannelService {
 
     const nextError = ok
       ? null
-      : sanitizeChannelError(errorMsg?.trim() || "Channel delivery failed");
+      : sanitizeChannelError(
+          errorMsg?.trim() || "Channel delivery failed",
+          knownSecrets
+        );
 
     this.sqlite
       .prepare(
         `UPDATE approval_channels
-         SET last_status = ?, last_error = ?, updated_at = ?
+         SET last_status = ?, last_error = ?
          WHERE id = ?`
       )
-      .run(JSON.stringify(nextStored), nextError, now, existing.id);
+      .run(JSON.stringify(nextStored), nextError, existing.id);
 
     return this.getChannel(existing.id);
   }
@@ -716,14 +943,20 @@ export class ChannelService {
 
   private rowToSummary(row: ChannelRow): ApprovalChannelSummary {
     const provider = ApprovalChannelProviderSchema.parse(row.provider);
-    const config = this.decryptRowConfig(row, provider);
     const parsedStatus = parseStoredStatus(row.last_status);
+    let configPreview: Record<string, unknown>;
+    try {
+      const config = this.decryptRowConfig(row, provider);
+      configPreview = buildMaskedPreview(provider, config);
+    } catch {
+      configPreview = { error: "undecryptable" };
+    }
     return {
       id: row.id,
       name: row.name,
       provider,
       enabled: row.enabled === 1,
-      configPreview: buildMaskedPreview(provider, config),
+      configPreview,
       lastStatus: parsedStatus.lastStatus,
       lastSuccessAt: parsedStatus.lastSuccessAt,
       lastAttemptAt: parsedStatus.lastAttemptAt,

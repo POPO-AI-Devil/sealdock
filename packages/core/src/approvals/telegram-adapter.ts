@@ -97,7 +97,8 @@ export interface HandleTelegramCallbackResult {
     | "expired"
     | "format_mismatch"
     | "anomaly_blocks_15m"
-    | "already_resolved";
+    | "already_resolved"
+    | "decision_error";
   approvalId?: string;
   decision?: ApprovalDecision;
   status?: ApprovalStatus;
@@ -551,14 +552,25 @@ export class TelegramApprovalAdapter {
       );
     }
 
-    // 3. Idempotent decision dispatch
+    // 3. Idempotent decision dispatch (catch transient errors so user never hangs on spinner)
     const decidedBy = `telegram:${this.config.boundUserId}`;
-    const outcome = await this.onDecision(
-      approvalId,
-      decision,
-      decidedBy,
-      "telegram"
-    );
+    let outcome: TelegramDecisionOutcome;
+    try {
+      outcome = await this.onDecision(
+        approvalId,
+        decision,
+        decidedBy,
+        "telegram"
+      );
+    } catch {
+      await this.answerCallbackQuerySafe(query.id, "处理失败，请重试", true);
+      return {
+        handled: false,
+        reason: "decision_error",
+        approvalId,
+        decision,
+      };
+    }
 
     const statusLabel = formatStatusLabel(outcome.status);
     const toastText = outcome.applied
@@ -626,7 +638,9 @@ export class TelegramApprovalAdapter {
               await this.handleUpdate(update);
             } catch (err) {
               const rawMsg = err instanceof Error ? err.message : String(err);
-              this.onPollError?.(sanitizeChannelError(rawMsg));
+              this.onPollError?.(
+                sanitizeChannelError(rawMsg, [this.config.botToken])
+              );
             }
           }
         }
@@ -635,7 +649,9 @@ export class TelegramApprovalAdapter {
           break;
         }
         const rawMsg = err instanceof Error ? err.message : String(err);
-        this.onPollError?.(sanitizeChannelError(rawMsg));
+        this.onPollError?.(
+          sanitizeChannelError(rawMsg, [this.config.botToken])
+        );
         await this.sleepFn(backoffMs, signal);
         backoffMs = Math.min(backoffMs * 2, this.maxBackoffMs);
       }
@@ -718,7 +734,7 @@ export class TelegramApprovalAdapter {
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       throw new Error(
-        `Telegram API ${method} transport error: ${sanitizeChannelError(raw)}`
+        `Telegram API ${method} transport error: ${sanitizeChannelError(raw, [channelConfig.botToken])}`
       );
     }
 
@@ -734,7 +750,7 @@ export class TelegramApprovalAdapter {
         parsed?.description ??
         `HTTP ${response.status} ${response.statusText}`.trim();
       throw new Error(
-        `Telegram API ${method} failed: ${sanitizeChannelError(detail)}`
+        `Telegram API ${method} failed: ${sanitizeChannelError(detail, [channelConfig.botToken])}`
       );
     }
 

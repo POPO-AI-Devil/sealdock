@@ -33,17 +33,19 @@ export type SseEventType = (typeof SSE_EVENT_TYPES)[number];
  */
 const SECRET_SCRUB_PATTERNS: readonly RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
-  /\bbot\d+:[A-Za-z0-9_-]{16,}/g,
+  /\bbot\d{5,15}:[A-Za-z0-9_-]{16,}\b/gi,
+  /\b\d{5,15}:[A-Za-z0-9_-]{30,}\b/g,
   /\b(?:sk|pk|rk)-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g,
   /\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
-  /https?:\/\/[^\s/]+(?:\/[^\s?#]*)(?:\?[^\s#]*)?/gi,
+  /https?:\/\/[^\s/?#"'<>]+(?:\/[^\s?#"'<>]*)?(?:\?[^\s#"'<>]*)?(?:#[^\s"'<>]*)?/gi,
   /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
 ];
 
 function sanitizePiiFreeString(raw: string, maxLength: number): string {
-  let scrubbed = raw;
+  // Cap raw input length before regex passes to bound CPU work on hostile inputs
+  let scrubbed = raw.length > 4096 ? raw.slice(0, 4096) : raw;
   for (const pattern of SECRET_SCRUB_PATTERNS) {
     scrubbed = scrubbed.replace(pattern, "[REDACTED]");
   }
@@ -56,13 +58,11 @@ function sanitizePiiFreeString(raw: string, maxLength: number): string {
 const SafeIdSchema = z
   .string()
   .min(1)
-  .max(MAX_SAFE_ID_LEN)
   .transform((v) => sanitizePiiFreeString(v, MAX_SAFE_ID_LEN));
 
 const SafeShortTextSchema = z
   .string()
   .min(1)
-  .max(MAX_SAFE_META_TEXT_LEN * 2)
   .transform((v) => sanitizePiiFreeString(v, MAX_SAFE_META_TEXT_LEN));
 
 const SafeSha256Schema = z.string().regex(/^[0-9a-f]{16,64}$/i);
@@ -70,7 +70,6 @@ const SafeSha256Schema = z.string().regex(/^[0-9a-f]{16,64}$/i);
 const SafeChannelSchema = z
   .string()
   .min(1)
-  .max(64)
   .transform((v) => sanitizePiiFreeString(v, 64));
 
 const TimestampSchema = z
@@ -240,6 +239,30 @@ export function formatSseKeepalive(ts = Date.now()): string {
 }
 
 /**
+ * Recursively scrubs every string field (and string array elements) on a parsed
+ * legacy `RealtimeEvent` except the exact literal `type` discriminant.
+ */
+function sanitizeRealtimeEventStrings(event: RealtimeEvent): RealtimeEvent {
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(event)) {
+    if (key === "type") {
+      cleaned[key] = value;
+    } else if (typeof value === "string") {
+      cleaned[key] = sanitizePiiFreeString(value, MAX_SAFE_META_TEXT_LEN);
+    } else if (Array.isArray(value)) {
+      cleaned[key] = value.map((item) =>
+        typeof item === "string"
+          ? sanitizePiiFreeString(item, MAX_SAFE_META_TEXT_LEN)
+          : item
+      );
+    } else {
+      cleaned[key] = value;
+    }
+  }
+  return cleaned as RealtimeEvent;
+}
+
+/**
  * Validates and strips an event object so ONLY approved lightweight metadata fields
  * can ever be emitted on the SSE wire (zero PII, zero secrets, zero raw args).
  */
@@ -255,13 +278,7 @@ export function sanitizeSseEvent(input: unknown): AnySseEvent {
       return SseBusEventSchema.parse(input);
     }
     const rt = RealtimeEventSchema.parse(input);
-    if (rt.type === "circuit_breaker.tripped") {
-      return {
-        ...rt,
-        reason: sanitizePiiFreeString(rt.reason, MAX_SAFE_META_TEXT_LEN),
-      };
-    }
-    return rt;
+    return sanitizeRealtimeEventStrings(rt);
   }
   throw new Error("Invalid SSE event: missing string event type.");
 }
@@ -404,10 +421,17 @@ export class SseEventBus {
 
   /**
    * Validates, strips any non-allowlisted / PII properties, and broadcasts a lightweight
-   * event to all matching active subscribers. Returns the number of subscribers notified.
+   * event to all matching active subscribers. Returns the number of subscribers notified
+   * (returns 0 instead of throwing if an untrusted event fails validation so callers
+   * on critical approval/circuit-breaker paths are never interrupted).
    */
   public publish(event: AnySseEventInput): number {
-    const sanitized = sanitizeSseEvent(event);
+    let sanitized: AnySseEvent;
+    try {
+      sanitized = sanitizeSseEvent(event);
+    } catch {
+      return 0;
+    }
     this.eventSeq += 1;
     const frame = formatSseEvent(sanitized, this.eventSeq);
     const bytes = textEncoder.encode(frame);

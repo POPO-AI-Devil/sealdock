@@ -79,6 +79,8 @@ export interface FeishuInteractiveCardPayload {
 
 export interface SlackBlockKitPayload {
   text: string;
+  unfurl_links: false;
+  unfurl_media: false;
   blocks: Array<Record<string, unknown>>;
 }
 
@@ -152,8 +154,8 @@ function escapeSlackMrkdwn(input: string): string {
     .replace(/```/g, "` ` `");
 }
 
-function escapeMarkdownCodeBlock(input: string): string {
-  return input.replace(/```/g, "` ` `");
+function escapeSlackInlineCode(input: string): string {
+  return escapeSlackMrkdwn(input).replace(/`/g, "ˋ");
 }
 
 function escapeFeishuInlineText(input: string): string {
@@ -161,9 +163,31 @@ function escapeFeishuInlineText(input: string): string {
     .replace(/\\/g, "\\\\")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/```/g, "` ` `")
-    .replace(/\[/g, "\\[")
-    .replace(/\]/g, "\\]");
+    .replace(/`/g, "ˋ")
+    .replace(/\[/g, "［")
+    .replace(/\]/g, "］")
+    .replace(/\(/g, "（")
+    .replace(/\)/g, "）");
+}
+
+/**
+ * Character-level fullwidth neutralization for WeCom group bot markdown,
+ * which does NOT support multiline fenced code blocks. Ensures untrusted
+ * arguments or metadata can never emit parseable markdown links (`](http`),
+ * colored `<font>` tags, `<@all>` mentions, `<at>` tags, or inline formatting.
+ */
+function escapeWeComMarkdownUntrusted(input: string): string {
+  return input
+    .replace(/\[/g, "［")
+    .replace(/\]/g, "］")
+    .replace(/\(/g, "（")
+    .replace(/\)/g, "）")
+    .replace(/</g, "＜")
+    .replace(/>/g, "＞")
+    .replace(/\*/g, "＊")
+    .replace(/_/g, "＿")
+    .replace(/~/g, "～")
+    .replace(/`/g, "ˋ");
 }
 
 function normalizeEpochMs(ts: number): number {
@@ -474,15 +498,23 @@ export function formatFeishuApprovalCard(
 
   elements.push({ tag: "hr" });
 
-  // Isolated untrusted arguments zone
+  // Isolated untrusted arguments zone: MUST use plain_text (NEVER lark_md)
+  // so untrusted arguments cannot inject clickable links, <at> mentions, or markdown formatting.
   const argsLabel = args.truncated
     ? "脱敏参数正文（Untrusted Data Only · Truncated）"
     : "脱敏参数正文（Untrusted Data Only）";
   elements.push({
     tag: "div",
     text: {
-      tag: "lark_md",
-      content: `**${argsLabel}**\n\`\`\`json\n${escapeMarkdownCodeBlock(args.preview)}\n\`\`\``,
+      tag: "plain_text",
+      content: argsLabel,
+    },
+  });
+  elements.push({
+    tag: "div",
+    text: {
+      tag: "plain_text",
+      content: args.preview,
     },
   });
 
@@ -622,27 +654,27 @@ export function formatSlackApprovalCard(
     fields: [
       {
         type: "mrkdwn",
-        text: `*Agent:*\n\`${escapeSlackMrkdwn(meta.agentId)}\``,
+        text: `*Agent:*\n\`${escapeSlackInlineCode(meta.agentId)}\``,
       },
       {
         type: "mrkdwn",
-        text: `*Server:*\n\`${escapeSlackMrkdwn(meta.serverSlug)}\``,
+        text: `*Server:*\n\`${escapeSlackInlineCode(meta.serverSlug)}\``,
       },
       {
         type: "mrkdwn",
-        text: `*Tool:*\n\`${escapeSlackMrkdwn(meta.toolName)}\``,
+        text: `*Tool:*\n\`${escapeSlackInlineCode(meta.toolName)}\``,
       },
       {
         type: "mrkdwn",
-        text: `*Risk:*\n\`${escapeSlackMrkdwn(meta.riskLevel)}\``,
+        text: `*Risk:*\n\`${escapeSlackInlineCode(meta.riskLevel)}\``,
       },
       {
         type: "mrkdwn",
-        text: `*Args SHA-256:*\n\`${escapeSlackMrkdwn(meta.argsSha256Short)}…\``,
+        text: `*Args SHA-256:*\n\`${escapeSlackInlineCode(meta.argsSha256Short)}…\``,
       },
       {
         type: "mrkdwn",
-        text: `*Expires:*\n\`${escapeSlackMrkdwn(meta.expiresAtIso)}\``,
+        text: `*Expires:*\n\`${escapeSlackInlineCode(meta.expiresAtIso)}\``,
       },
     ],
   });
@@ -666,8 +698,8 @@ export function formatSlackApprovalCard(
       {
         type: "mrkdwn",
         text: allow15m
-          ? `Approval ID: \`${escapeSlackMrkdwn(meta.approvalId)}\` · Allowed actions: Approve Once / Allow 15m / Deny`
-          : `Approval ID: \`${escapeSlackMrkdwn(meta.approvalId)}\` · ⚠ Anomaly detected: ONLY Approve Once or Deny permitted`,
+          ? `Approval ID: \`${escapeSlackInlineCode(meta.approvalId)}\` · Allowed actions: Approve Once / Allow 15m / Deny`
+          : `Approval ID: \`${escapeSlackInlineCode(meta.approvalId)}\` · ⚠ Anomaly detected: ONLY Approve Once or Deny permitted`,
       },
     ],
   });
@@ -682,12 +714,14 @@ export function formatSlackApprovalCard(
     });
   }
 
-  const fallbackText = warningBanner
+  const rawFallbackText = warningBanner
     ? `${warningBanner} | ${meta.serverSlug}/${meta.toolName} (${meta.riskLevel})`
     : `Sealdock Approval Required: ${meta.serverSlug}/${meta.toolName} (${meta.riskLevel})`;
 
   return {
-    text: fallbackText,
+    text: escapeSlackMrkdwn(rawFallbackText),
+    unfurl_links: false,
+    unfurl_media: false,
     blocks,
   };
 }
@@ -762,21 +796,29 @@ export function formatWeComApprovalCard(
 
   const lines: string[] = [];
   if (warningBanner) {
-    lines.push(`> **${escapeFeishuInlineText(warningBanner)}**`);
+    lines.push(`> **${escapeWeComMarkdownUntrusted(warningBanner)}**`);
   }
   lines.push("### 🔐 Sealdock HITL 审批请求");
-  lines.push(`- **Approval ID:** \`${escapeFeishuInlineText(meta.approvalId)}\``);
-  lines.push(`- **Agent:** \`${escapeFeishuInlineText(meta.agentId)}\``);
-  lines.push(`- **Server:** \`${escapeFeishuInlineText(meta.serverSlug)}\``);
-  lines.push(`- **Tool:** \`${escapeFeishuInlineText(meta.toolName)}\``);
-  lines.push(`- **Risk:** \`${escapeFeishuInlineText(meta.riskLevel)}\``);
   lines.push(
-    `- **Args SHA-256:** \`${escapeFeishuInlineText(meta.argsSha256Short)}…\``
+    `- **Approval ID:** \`${escapeWeComMarkdownUntrusted(meta.approvalId)}\``
   );
-  lines.push(`- **Expires:** \`${escapeFeishuInlineText(meta.expiresAtIso)}\``);
+  lines.push(`- **Agent:** \`${escapeWeComMarkdownUntrusted(meta.agentId)}\``);
+  lines.push(
+    `- **Server:** \`${escapeWeComMarkdownUntrusted(meta.serverSlug)}\``
+  );
+  lines.push(`- **Tool:** \`${escapeWeComMarkdownUntrusted(meta.toolName)}\``);
+  lines.push(
+    `- **Risk:** \`${escapeWeComMarkdownUntrusted(meta.riskLevel)}\``
+  );
+  lines.push(
+    `- **Args SHA-256:** \`${escapeWeComMarkdownUntrusted(meta.argsSha256Short)}…\``
+  );
+  lines.push(
+    `- **Expires:** \`${escapeWeComMarkdownUntrusted(meta.expiresAtIso)}\``
+  );
   lines.push("");
   lines.push("**脱敏参数正文 (Untrusted Data Only):**");
-  lines.push(`\`\`\`json\n${escapeMarkdownCodeBlock(args.preview)}\n\`\`\``);
+  lines.push(escapeWeComMarkdownUntrusted(args.preview));
   if (options.reviewUrl) {
     lines.push("");
     lines.push(`[打开确认页（仅预览）](${options.reviewUrl})`);

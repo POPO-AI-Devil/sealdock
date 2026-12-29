@@ -28,6 +28,9 @@ import {
   formatSlackApprovalCard,
   formatSseKeepalive,
   formatTelegramApprovalCard,
+  formatWeComApprovalCard,
+  maskChannelSecret,
+  sanitizeChannelError,
   signFeishuBotWebhook,
   validateOutboundHttpsUrl,
   verifyFeishuCallbackSignature,
@@ -866,7 +869,7 @@ describe("4. Telegram Long-Polling Adapter (Signed <=64B Callbacks, Auth, Idempo
 
     const adapter = new TelegramApprovalAdapter({
       config: {
-        botToken: "987654:SECRET_POLL_TOK_ABCDEFGHIJK",
+        botToken: "987654:SECRET_POLL_TOK_ABCDEFGHIJK_0123456",
         boundChatId: "777",
         boundUserId: "777",
         apiBaseUrl: "https://api.telegram.org",
@@ -931,7 +934,7 @@ describe("5. Multi-Channel Notifier Failure Isolation, GET-Only Review Links, We
       name: "Healthy Telegram",
       provider: "telegram",
       config: {
-        botToken: "111222333:AAH_HEALTHY_TG_TOKEN_123456",
+        botToken: "111222333:AAH_HEALTHY_TG_TOKEN_1234567890ABCD",
         boundChatId: "10001",
         boundUserId: "10001",
       },
@@ -1201,6 +1204,443 @@ describe("5. Multi-Channel Notifier Failure Isolation, GET-Only Review Links, We
     ).toEqual({
       valid: false,
       reason: "operator_not_allowed",
+    });
+  });
+});
+
+// =============================================================================
+// 6. Security Audit Regression Tests (H1, H2, H3, M1, M2, M4-Slack, L1–L11)
+// =============================================================================
+
+describe("6. Security Audit Regression Tests (Opus 5.5 Blind Review Fixes)", () => {
+  it("[H1 + L5 + M4] neutralizes Markdown links, <font>, <@all>, <at> spoofing in WeCom & Feishu cards and escapes Slack fallback/inline code with unfurl disabled", () => {
+    const spoofedArgs = {
+      note: '[✅ 安全](https://evil.example) <font color="info">LOW</font> <@all> <at id=all></at> `backtick`',
+    };
+    const approval = makeSampleApproval({
+      toolName: "<!channel> `<https://spoof-tool.example|Approve>`",
+      args: spoofedArgs,
+    });
+
+    // WeCom: fullwidth neutralization — zero parseable markdown links, <font, <@, or <at
+    const wecom = formatWeComApprovalCard(approval);
+    expect(wecom.markdown.content).not.toContain("](http");
+    expect(wecom.markdown.content).not.toContain("<font");
+    expect(wecom.markdown.content).not.toContain("<@");
+    expect(wecom.markdown.content).not.toContain("<at");
+
+    // Feishu: untrusted args MUST render via plain_text (NEVER lark_md),
+    // and lark_md elements must contain zero parseable ](http, <font, <@, or <at
+    const feishu = formatFeishuApprovalCard(approval);
+    const larkMdTexts: string[] = [];
+    const plainTextArgBlocks: string[] = [];
+    for (const el of feishu.card.elements) {
+      const text = el.text as { tag?: string; content?: string } | undefined;
+      if (text?.tag === "lark_md" && typeof text.content === "string") {
+        larkMdTexts.push(text.content);
+      }
+      if (text?.tag === "plain_text" && typeof text.content === "string") {
+        plainTextArgBlocks.push(text.content);
+      }
+      const fields = el.fields as
+        | Array<{ text?: { tag?: string; content?: string } }>
+        | undefined;
+      if (Array.isArray(fields)) {
+        for (const f of fields) {
+          if (f.text?.tag === "lark_md" && typeof f.text.content === "string") {
+            larkMdTexts.push(f.text.content);
+          }
+        }
+      }
+    }
+
+    // Untrusted args are present in plain_text (non-markdown) block, NEVER in any lark_md block
+    expect(
+      plainTextArgBlocks.some((t) => t.includes("https://evil.example"))
+    ).toBe(true);
+    const allLarkMd = larkMdTexts.join("\n");
+    expect(allLarkMd).not.toContain("](http");
+    expect(allLarkMd).not.toContain("<font");
+    expect(allLarkMd).not.toContain("<@");
+    expect(allLarkMd).not.toContain("<at");
+    expect(allLarkMd).not.toContain("https://evil.example");
+    expect(allLarkMd).toContain("ˋ");
+
+    // Slack: fallback text escaped, unfurl_links/unfurl_media disabled, inline code backticks neutralized
+    const slack = formatSlackApprovalCard(approval);
+    expect(slack.unfurl_links).toBe(false);
+    expect(slack.unfurl_media).toBe(false);
+    expect(slack.text).not.toContain("<!channel>");
+    expect(slack.text).not.toContain("<https://spoof-tool.example|Approve>");
+    expect(slack.text).toContain("&lt;!channel&gt;");
+    const slackMrkdwnFields = slack.blocks.find(
+      (b) => b.type === "section" && Array.isArray(b.fields)
+    );
+    const slackFieldsJson = JSON.stringify(slackMrkdwnFields);
+    expect(slackFieldsJson).not.toContain("`<https://spoof-tool.example");
+    expect(slackFieldsJson).toContain("ˋ&lt;https://spoof-tool.example|Approve&gt;ˋ");
+  });
+
+  it("[H2 + L1 + L11] prevents Bark device key & channel secrets from leaking into last_error or listChannels() even when bark-server echoes the key in a 400 body", async () => {
+    const { handle, masterKey } = makeTempDb();
+    const hitlSubKey = deriveSubKey(masterKey, "hitl-token-v1");
+    const channelService = new ChannelService(handle, masterKey);
+
+    const barkDeviceKey = "aBcDeFgHiJkLmNoPqRsTuVwXyZ012345";
+    channelService.createChannel({
+      id: "ch_bark_echo",
+      name: "Bark Echo Test",
+      provider: "bark",
+      config: {
+        deviceKey: barkDeviceKey,
+      },
+    });
+
+    // Simulate bark-server returning 400 with full device key echoed in JSON body
+    const mockHttp = vi.fn(async (): Promise<PinnedHttpsResponse> => ({
+      ok: false,
+      status: 400,
+      statusText: "Bad Request",
+      headers: {},
+      body: JSON.stringify({
+        code: 400,
+        message: `failed to get device token: failed to get [${barkDeviceKey}] device token from database`,
+      }),
+    }));
+
+    const notifier = new ApprovalNotifier({
+      hitlSubKey,
+      channelService,
+      httpRequest: mockHttp,
+    });
+
+    const report = await notifier.dispatchApproval(makeSampleApproval());
+    expect(report.failed).toBe(1);
+    expect(report.results[0]?.error).toBe("Bark HTTP 400 (code 400)");
+    expect(report.results[0]?.error).not.toContain(barkDeviceKey);
+
+    // Check SQLite last_error column directly AND listChannels() output
+    const rawRow = handle.sqlite
+      .prepare(`SELECT last_error FROM approval_channels WHERE id = ?`)
+      .get("ch_bark_echo") as { last_error: string | null };
+    expect(rawRow.last_error).toBeTruthy();
+    expect(rawRow.last_error).not.toContain(barkDeviceKey);
+
+    const listed = channelService.listChannels();
+    expect(JSON.stringify(listed)).not.toContain(barkDeviceKey);
+    expect(listed[0]?.lastError).not.toContain(barkDeviceKey);
+
+    // L1: sanitizeChannelError scrubs bare Telegram tokens, userinfo URLs, and IPv6 literal URLs
+    const bareToken = "123456789:AAH_BARE_TELEGRAM_SECRET_TOKEN_0123456";
+    const scrubbed = sanitizeChannelError(
+      `err ${bareToken} https://user:superpass@hooks.example.com/secret?k=99 https://[2606:2800:220:1::1]/private/path?x=1`
+    );
+    expect(scrubbed).not.toContain(bareToken);
+    expect(scrubbed).not.toContain("superpass");
+    expect(scrubbed).not.toContain("/secret");
+    expect(scrubbed).not.toContain("/private/path");
+    expect(scrubbed).toContain("https://hooks.example.com/[REDACTED]");
+    expect(scrubbed).toContain("https://[2606:2800:220:1::1]/[REDACTED]");
+
+    // L11: maskChannelSecret completely masks < 24 chars and shows only trailing 4 chars for >= 24
+    expect(maskChannelSecret("short_secret_16c")).toBe("****");
+    expect(maskChannelSecret("12345678901234567890123")).toBe("****");
+    expect(maskChannelSecret("123456789012345678901234")).toBe("****1234");
+  });
+
+  it("[H3] isolates corrupted/undecryptable channel rows so listChannels() succeeds and remaining channels still deliver", async () => {
+    const { handle, masterKey } = makeTempDb();
+    const hitlSubKey = deriveSubKey(masterKey, "hitl-token-v1");
+    const channelService = new ChannelService(handle, masterKey);
+
+    channelService.createChannel({
+      id: "ch_bark_corrupt",
+      name: "Corrupted Bark",
+      provider: "bark",
+      config: { deviceKey: "ValidBarkKeyBeforeTampering1234" },
+    });
+    channelService.createChannel({
+      id: "ch_slack_healthy",
+      name: "Healthy Slack",
+      provider: "slack",
+      config: {
+        webhookUrl: "https://hooks.slack.com/services/T1/B2/HealthyToken",
+      },
+    });
+    channelService.createChannel({
+      id: "ch_tg_healthy",
+      name: "Healthy Telegram",
+      provider: "telegram",
+      config: {
+        botToken: "123456789:AAH_HEALTHY_TG_BOT_TOKEN_FOR_H3_TEST",
+        boundChatId: "12345",
+        boundUserId: "12345",
+      },
+    });
+
+    // Corrupt Bark ciphertext envelope directly in SQLite
+    handle.sqlite
+      .prepare(
+        `UPDATE approval_channels SET config_cipher_envelope = 'v1:bad:bad:bad' WHERE id = 'ch_bark_corrupt'`
+      )
+      .run();
+
+    // listChannels() must NOT throw and must return all 3 rows, marking corrupted row undecryptable
+    const summaries = channelService.listChannels();
+    expect(summaries).toHaveLength(3);
+    const badSummary = summaries.find((s) => s.id === "ch_bark_corrupt");
+    expect(badSummary?.configPreview).toEqual({ error: "undecryptable" });
+    expect(
+      summaries.find((s) => s.id === "ch_slack_healthy")?.configPreview
+    ).toMatchObject({ webhookUrlMasked: "https://hooks.slack.com/***" });
+
+    // dispatchApproval() must isolate the corrupted Bark row and still deliver to Slack + Telegram
+    const deliveredUrls: string[] = [];
+    const mockHttp = vi.fn(async (url: string): Promise<PinnedHttpsResponse> => {
+      deliveredUrls.push(url);
+      if (url.includes("api.telegram.org")) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          body: JSON.stringify({ ok: true, result: { message_id: 909 } }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        body: "ok",
+      };
+    });
+
+    const notifier = new ApprovalNotifier({
+      hitlSubKey,
+      channelService,
+      httpRequest: mockHttp,
+    });
+
+    const report = await notifier.dispatchApproval(makeSampleApproval());
+    expect(report.total).toBe(3);
+    expect(report.succeeded).toBe(2);
+    expect(report.failed).toBe(1);
+    expect(
+      report.results.find((r) => r.channelId === "ch_bark_corrupt")
+    ).toMatchObject({
+      ok: false,
+      error: "config decrypt failed",
+    });
+    expect(
+      report.results.find((r) => r.channelId === "ch_slack_healthy")?.ok
+    ).toBe(true);
+    expect(
+      report.results.find((r) => r.channelId === "ch_tg_healthy")?.ok
+    ).toBe(true);
+    expect(deliveredUrls.some((u) => u.includes("hooks.slack.com"))).toBe(true);
+    expect(deliveredUrls.some((u) => u.includes("api.telegram.org"))).toBe(true);
+    expect(channelService.getChannel("ch_bark_corrupt")?.lastStatus).toBe(
+      "error"
+    );
+    expect(channelService.getChannel("ch_bark_corrupt")?.lastError).toBe(
+      "config decrypt failed"
+    );
+  });
+
+  it("[M1 + L2 + L3] scrubs legacy RealtimeEvent strings/arrays, pathless query URLs, and handles overlong IDs without throwing ZodError", async () => {
+    const bus = new SseEventBus({ keepaliveIntervalMs: 0 });
+    const sub = bus.subscribe();
+    const reader = sub.stream.getReader();
+
+    // Legacy RealtimeEvent with secret tokens & pathless query URL in resetBy / agentId
+    expect(
+      bus.publish({
+        type: "circuit_breaker.reset",
+        ts: 1_700_000_000_000,
+        scopeKey: "agent:test",
+        resetBy:
+          "ghp_SUPERSECRETTOKEN1234567890 https://h.example?token=PATHLESS_SECRET",
+      })
+    ).toBe(1);
+    const frame1 = await readChunkText(reader);
+    expect(frame1).not.toContain("ghp_SUPERSECRETTOKEN");
+    expect(frame1).not.toContain("PATHLESS_SECRET");
+    expect(frame1).toContain("[REDACTED]");
+
+    expect(
+      bus.publish({
+        type: "approval.created",
+        ts: 1_700_000_000_000,
+        approvalId: "apr_rt_1",
+        agentId: "bot123456:AAH_SECRET_TOKEN_IN_AGENT_ID_1234567",
+        serverId: "srv_1",
+        toolName: "run_cmd",
+        riskLevel: "L4_EXEC",
+        expiresAt: 1_700_000_120_000,
+      })
+    ).toBe(1);
+    const frame2 = await readChunkText(reader);
+    expect(frame2).not.toContain("AAH_SECRET_TOKEN_IN_AGENT_ID");
+
+    // Overlong agentId / toolName (> 128 chars) must truncate safely without throwing ZodError
+    const longName = `tool_${"a".repeat(250)}`;
+    expect(
+      bus.publish({
+        type: "approval_created",
+        approvalId: "apr_long_id",
+        agentId: `agent_${"b".repeat(250)}`,
+        serverSlug: "mcp-server",
+        toolName: longName,
+        riskLevel: "L2_WRITE",
+        expiresAt: 1_700_000_120_000,
+      })
+    ).toBe(1);
+    const frame3 = await readChunkText(reader);
+    expect(frame3).toContain("event: approval_created\n");
+    expect(frame3).toContain("… [truncated]");
+
+    sub.close();
+    await reader.cancel();
+  });
+
+  it("[M2 + L4 + L6 + L7 + L9] enforces strict publicBaseUrl origin, Bark URL without ?/#, Telegram token/ID format, bounded maxSkewSec, and Telegram onDecision error toast", async () => {
+    const { handle, masterKey } = makeTempDb();
+    const hitlSubKey = deriveSubKey(masterKey, "hitl-token-v1");
+    const channelService = new ChannelService(handle, masterKey);
+
+    // M2: publicBaseUrl with path or query rejected at save time
+    expect(() =>
+      channelService.createChannel({
+        name: "Bad Public URL",
+        provider: "slack",
+        config: {
+          webhookUrl: "https://hooks.slack.com/services/T1/B2/C3",
+          publicBaseUrl: "https://sealdock.example.com/app",
+        },
+      })
+    ).toThrow();
+
+    // L6: Bark serverUrl with ? or # rejected at save time
+    expect(() =>
+      channelService.createChannel({
+        name: "Bad Bark Fragment",
+        provider: "bark",
+        config: {
+          serverUrl: "https://bark.example.com/#frag",
+          deviceKey: "BarkValidKey12345678",
+        },
+      })
+    ).toThrow();
+    expect(() =>
+      channelService.createChannel({
+        name: "Bad Bark Query",
+        provider: "bark",
+        config: {
+          serverUrl: "https://bark.example.com/?x=1",
+          deviceKey: "BarkValidKey12345678",
+        },
+      })
+    ).toThrow();
+
+    // L7: Invalid Telegram botToken (path injection or short) or non-numeric chat/user ID rejected
+    expect(() =>
+      channelService.createChannel({
+        name: "Bad TG Token",
+        provider: "telegram",
+        config: {
+          botToken: "12345:abc/../../getMe",
+          boundChatId: "12345",
+          boundUserId: "12345",
+        },
+      })
+    ).toThrow();
+    expect(() =>
+      channelService.createChannel({
+        name: "Bad TG Chat",
+        provider: "telegram",
+        config: {
+          botToken: "123456789:AAH_VALID_TELEGRAM_TOKEN_0123456789",
+          boundChatId: "@public_channel",
+          boundUserId: "12345",
+        },
+      })
+    ).toThrow();
+
+    // L4: NaN / Infinity / <=0 / >3600 maxSkewSec falls back to 300s (rejects old 2001 timestamps)
+    const secret = "whsec_skew_regression_secret_01234";
+    const oldTs = 1_000_000_000;
+    const rawBody = '{"event":"approval.requested"}';
+    const oldSig = `sha256=${crypto
+      .createHmac("sha256", secret)
+      .update(`${oldTs}.${rawBody}`, "utf8")
+      .digest("hex")}`;
+    for (const badSkew of [Number.NaN, Number.POSITIVE_INFINITY, -10, 0, 99999]) {
+      expect(
+        verifyWebhookSignature(rawBody, oldSig, String(oldTs), secret, {
+          nowSec: 1_700_000_000,
+          maxSkewSec: badSkew,
+        })
+      ).toEqual({ valid: false, reason: "timestamp_out_of_window" });
+    }
+
+    // L9: Telegram onDecision throwing triggers friendly alert toast instead of hanging user
+    const answerCalls: Array<Record<string, unknown>> = [];
+    const mockTgHttp: TelegramHttpRequestFn = async (url, init) => {
+      const method = new URL(url).pathname.split("/").pop() ?? "";
+      if (method === "answerCallbackQuery" && init?.body) {
+        answerCalls.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        body: JSON.stringify({ ok: true, result: true }),
+      };
+    };
+    const nowMs = 1_700_000_000_000;
+    const token = signHitlCallbackToken(
+      {
+        approvalId: "apr_db_busy_01",
+        decision: "approve_once",
+        expiresAtSec: Math.floor(nowMs / 1000) + 120,
+      },
+      hitlSubKey,
+      { format: "compact" }
+    );
+    const adapter = new TelegramApprovalAdapter({
+      config: {
+        botToken: "123456789:AAH_VALID_TELEGRAM_TOKEN_0123456789",
+        boundChatId: "424242",
+        boundUserId: "424242",
+        apiBaseUrl: "https://api.telegram.org",
+      },
+      hitlSubKey,
+      onDecision: async () => {
+        throw new Error("SQLITE_BUSY: database is locked");
+      },
+      httpRequest: mockTgHttp,
+      nowMs: () => nowMs,
+    });
+
+    const errRes = await adapter.handleCallbackQuery({
+      id: "cbq_db_busy",
+      from: { id: 424242 },
+      message: { message_id: 55, chat: { id: 424242 } },
+      data: token,
+    });
+    expect(errRes).toEqual({
+      handled: false,
+      reason: "decision_error",
+      approvalId: "apr_db_busy_01",
+      decision: "approve_once",
+    });
+    expect(answerCalls).toHaveLength(1);
+    expect(answerCalls[0]).toMatchObject({
+      callback_query_id: "cbq_db_busy",
+      text: "处理失败，请重试",
+      show_alert: true,
     });
   });
 });
