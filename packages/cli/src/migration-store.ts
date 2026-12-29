@@ -257,6 +257,17 @@ export function runScanAndMigrate(
   const scanReport = scanConfigs(options.scanOptions ?? {});
   const migrations: RunMigrationSummary["migrations"] = [];
 
+  // H-1: Pre-load existing mcp_servers so serverIdResolver and proxySlugResolver
+  // stay 100% consistent between rewritten client configs (--server <slug>) and SQLite rows.
+  const existingRows = options.database.sqlite
+    .prepare(`SELECT id, slug FROM mcp_servers`)
+    .all() as Array<{ id: string; slug: string }>;
+  const takenSlugs = new Set<string>(existingRows.map((r) => r.slug));
+  const existingSlugById = new Map<string, string>(
+    existingRows.map((r) => [r.id, r.slug])
+  );
+  const resolvedSlugCache = new Map<string, string>();
+
   for (const target of scanReport.targets) {
     const clientHashId = buildDiscoveredClientId(
       target.clientName,
@@ -277,6 +288,39 @@ export function runScanAndMigrate(
       continue;
     }
 
+    const computeServerId = (slug: string, projectPath?: string): string => {
+      const hash = crypto
+        .createHash("sha256")
+        .update(
+          `${target.clientName}:${path.resolve(target.configPath)}:${projectPath ?? ""}:${slug}`,
+          "utf8"
+        )
+        .digest("hex")
+        .slice(0, 12);
+      return `srv_${slug.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 24)}_${hash}`;
+    };
+
+    const computeProxySlug = (slug: string, projectPath?: string): string => {
+      const serverId = computeServerId(slug, projectPath);
+      const cached = resolvedSlugCache.get(serverId);
+      if (cached) {
+        return cached;
+      }
+      const existingSlug = existingSlugById.get(serverId);
+      if (existingSlug) {
+        resolvedSlugCache.set(serverId, existingSlug);
+        return existingSlug;
+      }
+      const effectiveSlug = resolveUniqueServerSlug(
+        slug,
+        projectPath,
+        takenSlugs
+      );
+      takenSlugs.add(effectiveSlug);
+      resolvedSlugCache.set(serverId, effectiveSlug);
+      return effectiveSlug;
+    };
+
     const result = migrateConfig(
       {
         clientName: target.clientName,
@@ -290,14 +334,8 @@ export function runScanAndMigrate(
         onConflict: options.onConflict ?? "fail",
         allowScopeMerge: options.allowScopeMerge === true,
         dryRun: options.dryRun === true,
-        serverIdResolver: (slug) => {
-          const hash = crypto
-            .createHash("sha256")
-            .update(`${target.clientName}:${path.resolve(target.configPath)}:${slug}`, "utf8")
-            .digest("hex")
-            .slice(0, 12);
-          return `srv_${slug.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 24)}_${hash}`;
-        },
+        serverIdResolver: computeServerId,
+        proxySlugResolver: computeProxySlug,
       }
     );
 

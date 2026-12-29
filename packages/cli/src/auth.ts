@@ -1,16 +1,22 @@
 import crypto from "node:crypto";
 import {
   CSRF_COOKIE_NAME,
+  SecurityConfigError,
   computeCsrfToken,
   deriveSubKey,
   generateCsrfPair,
   parseCookieValue,
   verifyCsrfToken,
 } from "@sealdock/core";
-import type { LocalRuntimeConfig, OnlineRuntimeConfig } from "./config.js";
+import {
+  isNodeArgon2Supported,
+  type LocalRuntimeConfig,
+  type OnlineRuntimeConfig,
+} from "./config.js";
 
 export const SESSION_COOKIE_NAME = "sealdock_session";
 export const DEFAULT_SESSION_TTL_SEC = 12 * 60 * 60; // 12 hours
+export const DEFAULT_MAX_CONCURRENT_KDF = 4;
 
 export interface OwnerSession {
   sub: string;
@@ -27,7 +33,12 @@ export interface AuthManagerOptions {
   sessionKey: Buffer;
   localAdminToken?: string | null;
   sessionTtlSec?: number;
+  maxConcurrentKdf?: number;
 }
+
+export type VerifyLoginResult =
+  | { ok: true; username: string }
+  | { ok: false; busy?: boolean };
 
 function timingSafeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -38,7 +49,40 @@ function timingSafeEqualUtf8(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function verifyArgon2idPassword(password: string, encodedHash: string): boolean {
+function scryptAsync(
+  password: string,
+  salt: Buffer,
+  keylen: number,
+  options: crypto.ScryptOptions
+): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(password, salt, keylen, options, (err, derivedKey) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(derivedKey);
+      }
+    });
+  });
+}
+
+type NodeArgon2AsyncFn = (
+  algorithm: "argon2id",
+  params: {
+    message: string | Buffer;
+    nonce: Buffer;
+    parallelism: number;
+    tagLength: number;
+    memory: number;
+    passes: number;
+  },
+  cb: (err: Error | null, derivedKey: Buffer) => void
+) => void;
+
+async function verifyArgon2idPasswordAsync(
+  password: string,
+  encodedHash: string
+): Promise<boolean> {
   // Parse PHC format: $argon2id$v=19$m=65536,t=3,p=4$<salt_b64>$<hash_b64>
   const parts = encodedHash.split("$");
   if (parts.length !== 6 || parts[1] !== "argon2id") {
@@ -68,35 +112,29 @@ function verifyArgon2idPassword(password: string, encodedHash: string): boolean 
     return false;
   }
 
-  // Node 24.7+ exposes crypto.argon2Sync
-  const maybeArgon2 = (
-    crypto as unknown as {
-      argon2Sync?: (
-        algorithm: "argon2id",
-        params: {
-          message: string | Buffer;
-          nonce: Buffer;
-          parallelism: number;
-          tagLength: number;
-          memory: number;
-          passes: number;
-        }
-      ) => Buffer;
-    }
-  ).argon2Sync;
-
+  const maybeArgon2 = (crypto as unknown as { argon2?: NodeArgon2AsyncFn })
+    .argon2;
   if (typeof maybeArgon2 !== "function") {
     return false;
   }
 
   try {
-    const actual = maybeArgon2("argon2id", {
-      message: password,
-      nonce: salt,
-      parallelism,
-      tagLength: expected.length,
-      memory,
-      passes,
+    const actual = await new Promise<Buffer>((resolve, reject) => {
+      maybeArgon2(
+        "argon2id",
+        {
+          message: password,
+          nonce: salt,
+          parallelism,
+          tagLength: expected.length,
+          memory,
+          passes,
+        },
+        (err, derived) => {
+          if (err) reject(err);
+          else resolve(derived);
+        }
+      );
     });
     if (actual.length !== expected.length) {
       return false;
@@ -113,13 +151,30 @@ export class AuthManager {
   private readonly csrfSubKey: Buffer;
   private readonly localAdminTokenHash: Buffer | null;
   private readonly sessionTtlSec: number;
+  private readonly maxConcurrentKdf: number;
+  private activeKdfCount = 0;
   private destroyed = false;
 
   constructor(options: AuthManagerOptions) {
+    if (
+      options.config.mode === "online" &&
+      options.config.adminPasswordSpec.kind === "argon2id" &&
+      !isNodeArgon2Supported()
+    ) {
+      throw new SecurityConfigError(
+        "ARGON2_UNSUPPORTED_RUNTIME",
+        "Argon2id password verification requires Node.js >= 24.7 (native crypto.argon2)."
+      );
+    }
+
     this.config = options.config;
     this.sessionSubKey = deriveSubKey(options.sessionKey, "session-v1");
     this.csrfSubKey = deriveSubKey(options.masterKey, "csrf-v1");
     this.sessionTtlSec = options.sessionTtlSec ?? DEFAULT_SESSION_TTL_SEC;
+    this.maxConcurrentKdf = Math.max(
+      1,
+      options.maxConcurrentKdf ?? DEFAULT_MAX_CONCURRENT_KDF
+    );
 
     if (options.config.mode === "local" && options.localAdminToken) {
       this.localAdminTokenHash = crypto
@@ -145,15 +200,15 @@ export class AuthManager {
   }
 
   /**
-   * Verifies owner login credentials in constant time.
-   * - In `local` mode: verifies `token` (or `password`) against the 0600 local-admin.token.
-   * - In `online` mode: verifies `username` + `password` against Argon2id or scrypt hash.
+   * H-2: Verifies owner login credentials in constant time using non-blocking
+   * asynchronous KDF (`crypto.scrypt` / `crypto.argon2`) with bounded concurrency
+   * so login bursts cannot block the Node.js event loop or exhaust worker threads.
    */
-  public verifyLogin(input: {
+  public async verifyLogin(input: {
     username?: string;
     password?: string;
     token?: string;
-  }): { ok: true; username: string } | { ok: false } {
+  }): Promise<VerifyLoginResult> {
     if (this.destroyed) {
       return { ok: false };
     }
@@ -173,39 +228,51 @@ export class AuthManager {
       return { ok: true, username: "local-owner" };
     }
 
-    // Online mode: strict username + password verification
+    // Online mode: strict username + async KDF password verification
     const expectedUser = this.config.authUsername;
     const providedUser = (input.username ?? "").trim();
     const providedPassword = input.password ?? "";
     if (!providedUser || !providedPassword) {
       return { ok: false };
     }
-    const userOk = timingSafeEqualUtf8(providedUser, expectedUser);
 
-    let passOk = false;
-    const spec = this.config.adminPasswordSpec;
-    if (spec.kind === "scrypt") {
-      const salt = Buffer.from(spec.saltHex, "hex");
-      const expected = Buffer.from(spec.hashHex, "hex");
-      const actual = crypto.scryptSync(providedPassword, salt, 32, {
-        N: 16384,
-        r: 8,
-        p: 1,
-      });
-      passOk =
-        actual.length === expected.length &&
-        crypto.timingSafeEqual(actual, expected);
-    } else {
-      passOk = verifyArgon2idPassword(providedPassword, spec.hash);
+    if (this.activeKdfCount >= this.maxConcurrentKdf) {
+      return { ok: false, busy: true };
     }
 
-    if (!userOk || !passOk) {
-      return { ok: false };
+    this.activeKdfCount += 1;
+    try {
+      const userOk = timingSafeEqualUtf8(providedUser, expectedUser);
+      let passOk = false;
+      const spec = this.config.adminPasswordSpec;
+      if (spec.kind === "scrypt") {
+        const salt = Buffer.from(spec.saltHex, "hex");
+        const expected = Buffer.from(spec.hashHex, "hex");
+        const actual = await scryptAsync(providedPassword, salt, 32, {
+          N: 16384,
+          r: 8,
+          p: 1,
+        });
+        passOk =
+          actual.length === expected.length &&
+          crypto.timingSafeEqual(actual, expected);
+      } else {
+        passOk = await verifyArgon2idPasswordAsync(providedPassword, spec.hash);
+      }
+
+      if (!userOk || !passOk) {
+        return { ok: false };
+      }
+      return { ok: true, username: expectedUser };
+    } finally {
+      this.activeKdfCount -= 1;
     }
-    return { ok: true, username: expectedUser };
   }
 
-  public issueSessionToken(username: string, nowSec = Math.floor(Date.now() / 1000)): string {
+  public issueSessionToken(
+    username: string,
+    nowSec = Math.floor(Date.now() / 1000)
+  ): string {
     const payload: OwnerSession = {
       sub: username,
       role: "owner",

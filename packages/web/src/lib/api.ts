@@ -851,14 +851,22 @@ export class SealdockApiClient {
 
   public async resolveSchemaDrift(
     driftId: string,
-    action: "repin" | "keep_frozen"
+    action: "repin" | "keep_frozen",
+    expectedSha256?: string
   ): Promise<{ snapshot: ConsoleSnapshot; message: string }> {
     if (this.mode === "demo") {
       return this.demo.resolveSchemaDrift(driftId, action);
     }
+    const init: RequestInit =
+      action === "repin"
+        ? {
+            method: "POST",
+            body: JSON.stringify({ expectedSha256 }),
+          }
+        : { method: "POST" };
     await this.fetchJson(
       `/api/schema-pins/${encodeURIComponent(driftId)}/${action}`,
-      { method: "POST" }
+      init
     );
     return {
       snapshot: await this.fetchLiveSnapshot(),

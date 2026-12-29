@@ -100,6 +100,10 @@ docker compose up -d
 
 仓库内置的 [`docker-compose.yml`](./docker-compose.yml) 默认以非 root `USER node` 运行，启用 `read_only: true`、`tmpfs: [/tmp]`、`cap_drop: [ALL]`、`no-new-privileges:true` 及独立的 `/data`、`/keys` 数据卷。
 
+> **Linux 异卷 `st_dev` 提示**：在 Linux Docker Engine 下，默认 `local` 命名卷均位于宿主机同一 `/var/lib/docker/volumes` 分区而共享 `st_dev`。生产 `SEALDOCK_MODE=online` 部署请将 `/keys` 挂载至独立分区/块设备、`tmpfs` 或外部 Secret Volume，以满足物理异卷校验。
+>
+> **Node.js Argon2id 兼容性提示**：`SEALDOCK_AUTH_PASSWORD_HASH`（Argon2id）依赖 Node.js >= 24.7 原生 `crypto.argon2`。若运行在 Node 22 环境，请配置强密码 `SEALDOCK_ADMIN_PASSWORD`（≥16 位、≥3 类字符）或升级至 Node 24 LTS。
+
 ---
 
 ## 安全模型与许可协议

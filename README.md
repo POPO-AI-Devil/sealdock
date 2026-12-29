@@ -100,6 +100,10 @@ docker compose up -d
 
 The provided [`docker-compose.yml`](./docker-compose.yml) runs as non-root `USER node` with `read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]`, `no-new-privileges:true`, and physically separate `/data` and `/keys` volumes.
 
+> **Linux Volume Isolation Note**: On Linux Docker Engine, default `local` named volumes live under the same host `/var/lib/docker/volumes` filesystem and therefore share `st_dev`. For `SEALDOCK_MODE=online`, mount `/keys` onto a separate block device/partition, `tmpfs`, or external secret volume so `stat(/data).dev !== stat(/keys).dev`.
+>
+> **Node.js Argon2id Note**: `SEALDOCK_AUTH_PASSWORD_HASH` (Argon2id) requires Node.js >= 24.7 (`crypto.argon2`). On Node 22, use a strong `SEALDOCK_ADMIN_PASSWORD` (`>= 16` chars, `>= 3` classes) or run on Node 24 LTS.
+
 ---
 
 ## Security Model

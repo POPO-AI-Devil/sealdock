@@ -133,8 +133,8 @@ function sweepExpiredMapEntries(
 
 export class CircuitBreakerManager {
   private readonly db: SealdockDatabase;
-  private readonly writeStormMaxCalls: number;
-  private readonly aggregateWriteStormMaxCalls: number;
+  private writeStormMaxCalls: number;
+  private aggregateWriteStormMaxCalls: number;
   private readonly writeStormWindowMs: number;
   private readonly identicalRetryThreshold: number;
   private readonly readIdenticalRetryThreshold: number;
@@ -171,6 +171,20 @@ export class CircuitBreakerManager {
       config.denialLoopWindowMs ?? DEFAULT_DENIAL_LOOP_WINDOW_MS;
     this.onTripped = config.onTripped;
     this.onEvent = config.onEvent;
+  }
+
+  /**
+   * M-4: Hot-updates the write storm threshold (and derived aggregate threshold)
+   * on a running CircuitBreakerManager instance without requiring a daemon restart.
+   */
+  public setWriteStormMaxCalls(maxCalls: number): void {
+    if (!Number.isInteger(maxCalls) || maxCalls < 1) {
+      throw new RangeError(
+        "writeStormMaxCalls must be a positive integer (>= 1)."
+      );
+    }
+    this.writeStormMaxCalls = maxCalls;
+    this.aggregateWriteStormMaxCalls = maxCalls * 2;
   }
 
   /**

@@ -497,13 +497,15 @@ export function App() {
 
   const handleResolveSchemaDrift = async (
     driftId: string,
-    action: "repin" | "keep_frozen"
+    action: "repin" | "keep_frozen",
+    expectedSha256?: string
   ) => {
     await runAction(
       async () => {
         const { snapshot: next, message } = await client.resolveSchemaDrift(
           driftId,
-          action
+          action,
+          expectedSha256
         );
         setSnapshot(next);
         notify(message);

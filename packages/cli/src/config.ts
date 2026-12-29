@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   SecurityConfigError,
   assertKeyDataIsolation,
@@ -158,9 +159,15 @@ export function hashPasswordScrypt(password: string): {
   };
 }
 
+export function isNodeArgon2Supported(): boolean {
+  const c = crypto as unknown as { argon2?: unknown };
+  return typeof c.argon2 === "function";
+}
+
 export function resolveDefaultWebDistDir(): string {
-  // Works from both packages/cli/src (tsx/vitest) and packages/cli/dist (compiled JS)
-  const moduleDir = path.dirname(new URL(import.meta.url).pathname);
+  // L-3: Use fileURLToPath(import.meta.url) so paths containing spaces (%20) decode properly.
+  // Works from both packages/cli/src (tsx/vitest) and packages/cli/dist (compiled JS).
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(moduleDir, "../web-dist"),
     path.resolve(moduleDir, "../../web/dist"),
@@ -322,6 +329,13 @@ export function resolveRuntimeConfig(
       throw new SecurityConfigError(
         "INVALID_AUTH_PASSWORD_HASH",
         "Online mode requires SEALDOCK_AUTH_PASSWORD_HASH in strict Argon2id ($argon2id$...) format."
+      );
+    }
+    // L-5: Fail-Closed on Node.js < 24.7 where crypto.argon2 is unavailable
+    if (!isNodeArgon2Supported()) {
+      throw new SecurityConfigError(
+        "ARGON2_UNSUPPORTED_RUNTIME",
+        "SEALDOCK_AUTH_PASSWORD_HASH (Argon2id) requires Node.js >= 24.7 with native crypto.argon2 support. Upgrade Node.js to 24 LTS or provide a strong SEALDOCK_ADMIN_PASSWORD instead."
       );
     }
     adminPasswordSpec = { kind: "argon2id", hash: rawArgonHash };

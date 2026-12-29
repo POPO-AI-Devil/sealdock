@@ -43,6 +43,145 @@ import {
 } from "./migration-store.js";
 
 export const HTTP_SERVER_VERSION = "0.1.0";
+export const LOGIN_RATE_LIMIT_WINDOW_MS = 60_000;
+export const LOGIN_RATE_LIMIT_MAX_PER_IP = 10;
+export const LOGIN_RATE_LIMIT_MAX_GLOBAL = 50;
+const MAX_LOGIN_RATE_LIMIT_BUCKETS = 4096;
+
+/**
+ * H-2: Bounded in-memory sliding-window rate limiter for login endpoints
+ * (per remote IP + global bucket, capped Map size to prevent OOM).
+ */
+class LoginRateLimiter {
+  private readonly windowMs: number;
+  private readonly maxPerIp: number;
+  private readonly maxGlobal: number;
+  private readonly ipBuckets = new Map<string, number[]>();
+  private globalBucket: number[] = [];
+
+  constructor(
+    options: {
+      windowMs?: number;
+      maxPerIp?: number;
+      maxGlobal?: number;
+    } = {}
+  ) {
+    this.windowMs = options.windowMs ?? LOGIN_RATE_LIMIT_WINDOW_MS;
+    this.maxPerIp = options.maxPerIp ?? LOGIN_RATE_LIMIT_MAX_PER_IP;
+    this.maxGlobal = options.maxGlobal ?? LOGIN_RATE_LIMIT_MAX_GLOBAL;
+  }
+
+  private prune(list: number[], cutoff: number): number[] {
+    let idx = 0;
+    while (idx < list.length && list[idx]! < cutoff) {
+      idx += 1;
+    }
+    return idx === 0 ? list : list.slice(idx);
+  }
+
+  public check(
+    ip: string,
+    nowMs = Date.now()
+  ): { allowed: true } | { allowed: false; retryAfterSec: number } {
+    const cutoff = nowMs - this.windowMs;
+    this.globalBucket = this.prune(this.globalBucket, cutoff);
+    if (this.globalBucket.length >= this.maxGlobal) {
+      const oldest = this.globalBucket[0] ?? nowMs;
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000)),
+      };
+    }
+
+    const existing = this.ipBuckets.get(ip);
+    if (existing) {
+      const pruned = this.prune(existing, cutoff);
+      if (pruned.length === 0) {
+        this.ipBuckets.delete(ip);
+      } else {
+        this.ipBuckets.set(ip, pruned);
+        if (pruned.length >= this.maxPerIp) {
+          const oldest = pruned[0] ?? nowMs;
+          return {
+            allowed: false,
+            retryAfterSec: Math.max(
+              1,
+              Math.ceil((oldest + this.windowMs - nowMs) / 1000)
+            ),
+          };
+        }
+      }
+    }
+
+    return { allowed: true };
+  }
+
+  public recordFailure(ip: string, nowMs = Date.now()): void {
+    const cutoff = nowMs - this.windowMs;
+    this.globalBucket = this.prune(this.globalBucket, cutoff);
+    this.globalBucket.push(nowMs);
+
+    const existing = this.ipBuckets.get(ip);
+    const next = existing ? this.prune(existing, cutoff) : [];
+    next.push(nowMs);
+
+    if (!existing && this.ipBuckets.size >= MAX_LOGIN_RATE_LIMIT_BUCKETS) {
+      // Evict expired entries first, then oldest key to bound memory strictly
+      for (const [k, v] of this.ipBuckets.entries()) {
+        const p = this.prune(v, cutoff);
+        if (p.length === 0) {
+          this.ipBuckets.delete(k);
+        }
+      }
+      if (this.ipBuckets.size >= MAX_LOGIN_RATE_LIMIT_BUCKETS) {
+        const oldestKey = this.ipBuckets.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.ipBuckets.delete(oldestKey);
+        }
+      }
+    }
+    this.ipBuckets.set(ip, next);
+  }
+
+  public resetIp(ip: string): void {
+    this.ipBuckets.delete(ip);
+  }
+}
+
+/**
+ * L-2: Safely decodes a URL path parameter, returning null on invalid percent-encoding.
+ */
+function safeDecodePathParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * H-3: Pre-normalization raw URL traversal detector executed BEFORE `new URL(...)`
+ * so WHATWG URL folding cannot hide `/../../../etc/passwd` or `/%2e%2e/etc/passwd`.
+ */
+function hasRawPathTraversal(rawUrl: string): boolean {
+  const qIdx = rawUrl.indexOf("?");
+  const hashIdx = rawUrl.indexOf("#");
+  let end = rawUrl.length;
+  if (qIdx >= 0 && qIdx < end) end = qIdx;
+  if (hashIdx >= 0 && hashIdx < end) end = hashIdx;
+  const rawPath = rawUrl.slice(0, end);
+
+  if (rawPath.includes("\0") || rawPath.includes("\\")) {
+    return true;
+  }
+  if (/(?:%2e|%2f|%5c|%00)/i.test(rawPath)) {
+    return true;
+  }
+  if (/(?:^|\/)\.\.?(?:\/|$)/.test(rawPath)) {
+    return true;
+  }
+  return false;
+}
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -186,7 +325,7 @@ function parseFormOrJsonBody(
   req: http.IncomingMessage
 ): Promise<
   | { ok: true; data: Record<string, unknown> }
-  | { ok: false; status: number; error: string }
+  | { ok: false; status: number; error: string; closeConnection?: boolean }
 > {
   const contentType = (
     readHeaderString(req.headers, "content-type") ?? ""
@@ -197,20 +336,40 @@ function parseFormOrJsonBody(
       const chunks: Buffer[] = [];
       let total = 0;
       const limit = 32 * 1024;
+      let settled = false;
+      let overflowed = false;
+
+      const finish = (
+        result:
+          | { ok: true; data: Record<string, unknown> }
+          | { ok: false; status: number; error: string; closeConnection?: boolean }
+      ) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+
+      // L-1: On overflow, stop buffering and resolve 413 cleanly with Connection: close
+      // WITHOUT prematurely calling req.destroy() (which caused TCP reset before 413 arrived).
       req.on("data", (chunk: Buffer) => {
+        if (overflowed) return;
         total += chunk.byteLength;
         if (total > limit) {
-          req.destroy();
-          resolve({
+          overflowed = true;
+          chunks.length = 0;
+          req.resume();
+          finish({
             ok: false,
             status: 413,
             error: "Form body exceeds maximum allowed size.",
+            closeConnection: true,
           });
           return;
         }
         chunks.push(chunk);
       });
       req.on("end", () => {
+        if (overflowed) return;
         const raw = Buffer.concat(chunks).toString("utf8");
         const params = new URLSearchParams(raw);
         const out: Record<string, unknown> = Object.create(null) as Record<
@@ -222,10 +381,10 @@ function parseFormOrJsonBody(
             out[k] = v;
           }
         }
-        resolve({ ok: true, data: out });
+        finish({ ok: true, data: out });
       });
       req.on("error", () => {
-        resolve({ ok: false, status: 400, error: "Failed to read form body." });
+        finish({ ok: false, status: 400, error: "Failed to read form body." });
       });
     });
   }
@@ -279,6 +438,11 @@ function renderHtmlShell(title: string, bodyHtml: string): string {
 export interface SealdockHttpServerOptions {
   config: DemoRuntimeConfig | LocalRuntimeConfig | OnlineRuntimeConfig;
   daemon?: SealdockDaemon;
+  loginRateLimit?: {
+    windowMs?: number;
+    maxPerIp?: number;
+    maxGlobal?: number;
+  };
 }
 
 export class SealdockHttpServer {
@@ -292,6 +456,7 @@ export class SealdockHttpServer {
   private readonly realWebDistRoot: string | null;
   private readonly cspHeader: string;
   private readonly staticCspHeader: string;
+  private readonly loginLimiter: LoginRateLimiter;
   private listeningPort: number;
 
   constructor(options: SealdockHttpServerOptions) {
@@ -299,6 +464,7 @@ export class SealdockHttpServer {
     this.daemon = options.daemon;
     this.listeningPort = options.config.port;
     this.webDistRoot = path.resolve(options.config.webDistDir);
+    this.loginLimiter = new LoginRateLimiter(options.loginRateLimit);
 
     let realRoot: string | null = null;
     let scriptHashes: string[] = [];
@@ -440,6 +606,17 @@ export class SealdockHttpServer {
   ): Promise<void> {
     const method = (req.method ?? "GET").toUpperCase();
     const rawUrl = req.url ?? "/";
+
+    // H-3: Inspect raw URL path BEFORE `new URL(...)` folds dot segments or %2e/%2f/%5c
+    if (hasRawPathTraversal(rawUrl)) {
+      this.sendJson(
+        res,
+        400,
+        errorResponse("PATH_TRAVERSAL_BLOCKED", "Invalid URL path.")
+      );
+      return;
+    }
+
     let parsedUrl: URL;
     try {
       parsedUrl = new URL(rawUrl, "http://127.0.0.1");
@@ -580,24 +757,86 @@ export class SealdockHttpServer {
       (pathname === "/api/auth/login" || pathname === "/login") &&
       method === "POST"
     ) {
+      // H-2: Enforce bounded sliding-window rate limiting BEFORE parsing or KDF work
+      const remoteIp = req.socket.remoteAddress ?? "unknown";
+      const rateCheck = this.loginLimiter.check(remoteIp);
+      if (!rateCheck.allowed) {
+        if (pathname === "/login") {
+          this.sendHtml(
+            res,
+            429,
+            renderHtmlShell(
+              "登录请求过于频繁",
+              `<h1>⏳ 请求过于频繁</h1><p>请在 ${rateCheck.retryAfterSec} 秒后重试。</p>`
+            ),
+            false,
+            { "Retry-After": String(rateCheck.retryAfterSec) }
+          );
+          return;
+        }
+        this.sendJson(
+          res,
+          429,
+          errorResponse(
+            "RATE_LIMITED",
+            `Too many failed login attempts. Retry after ${rateCheck.retryAfterSec}s.`
+          ),
+          { "Retry-After": String(rateCheck.retryAfterSec) }
+        );
+        return;
+      }
+
       const parsed = await parseFormOrJsonBody(req);
       if (!parsed.ok) {
+        const extra = parsed.closeConnection
+          ? { Connection: "close" }
+          : undefined;
+        if (parsed.closeConnection) {
+          res.once("finish", () => {
+            req.socket.destroy();
+          });
+        }
         this.sendJson(
           res,
           parsed.status,
-          errorResponse("BAD_REQUEST", parsed.error)
+          errorResponse(
+            parsed.status === 413 ? "PAYLOAD_TOO_LARGE" : "BAD_REQUEST",
+            parsed.error
+          ),
+          extra
         );
         return;
       }
       const username =
-        typeof parsed.data.username === "string" ? parsed.data.username : undefined;
+        typeof parsed.data.username === "string"
+          ? parsed.data.username
+          : undefined;
       const password =
-        typeof parsed.data.password === "string" ? parsed.data.password : undefined;
+        typeof parsed.data.password === "string"
+          ? parsed.data.password
+          : undefined;
       const token =
         typeof parsed.data.token === "string" ? parsed.data.token : undefined;
 
-      const verified = daemon.auth.verifyLogin({ username, password, token });
+      const verified = await daemon.auth.verifyLogin({
+        username,
+        password,
+        token,
+      });
       if (!verified.ok) {
+        if (verified.busy) {
+          this.sendJson(
+            res,
+            429,
+            errorResponse(
+              "AUTH_BUSY",
+              "Authentication concurrency limit reached; please retry shortly."
+            ),
+            { "Retry-After": "2" }
+          );
+          return;
+        }
+        this.loginLimiter.recordFailure(remoteIp);
         if (pathname === "/login") {
           this.sendHtml(
             res,
@@ -617,6 +856,7 @@ export class SealdockHttpServer {
         return;
       }
 
+      this.loginLimiter.resetIp(remoteIp);
       const sessionToken = daemon.auth.issueSessionToken(verified.username);
       const csrf = daemon.auth.issueCsrfPair();
       const cookies = [
@@ -692,8 +932,17 @@ export class SealdockHttpServer {
     // OR a valid one-time mobile HMAC token (w1.*).
     const decideMatch = /^\/api\/approvals\/([^/]+)\/decide$/.exec(pathname);
     if (decideMatch && method === "POST") {
+      const approvalIdParam = safeDecodePathParam(decideMatch[1]!);
+      if (!approvalIdParam) {
+        this.sendJson(
+          res,
+          400,
+          errorResponse("BAD_REQUEST", "Malformed approval ID encoding.")
+        );
+        return;
+      }
       await this.handleApprovalDecideApi(
-        decodeURIComponent(decideMatch[1]!),
+        approvalIdParam,
         req,
         cookieHeader,
         session,
@@ -863,7 +1112,15 @@ export class SealdockHttpServer {
       pathname
     );
     if (rotateMatch && method === "POST") {
-      const secretId = decodeURIComponent(rotateMatch[1]!);
+      const secretId = safeDecodePathParam(rotateMatch[1]!);
+      if (!secretId) {
+        this.sendJson(
+          res,
+          400,
+          errorResponse("BAD_REQUEST", "Malformed secret ID encoding.")
+        );
+        return;
+      }
       const parsed = await parseBoundedJsonBody(req);
       if (!parsed.ok || !parsed.data || typeof parsed.data !== "object") {
         this.sendJson(
@@ -896,7 +1153,15 @@ export class SealdockHttpServer {
 
     const deleteSecretMatch = /^\/api\/vault\/secrets\/([^/]+)$/.exec(pathname);
     if (deleteSecretMatch && method === "DELETE") {
-      const secretId = decodeURIComponent(deleteSecretMatch[1]!);
+      const secretId = safeDecodePathParam(deleteSecretMatch[1]!);
+      if (!secretId) {
+        this.sendJson(
+          res,
+          400,
+          errorResponse("BAD_REQUEST", "Malformed secret ID encoding.")
+        );
+        return;
+      }
       const deleted = daemon.vaultService.deleteSecret(secretId);
       if (!deleted) {
         this.sendJson(
@@ -1194,7 +1459,15 @@ export class SealdockHttpServer {
 
     const policyRuleMatch = /^\/api\/policies\/([^/]+)$/.exec(pathname);
     if (policyRuleMatch && method === "PUT") {
-      const ruleId = decodeURIComponent(policyRuleMatch[1]!);
+      const ruleId = safeDecodePathParam(policyRuleMatch[1]!);
+      if (!ruleId) {
+        this.sendJson(
+          res,
+          400,
+          errorResponse("BAD_REQUEST", "Malformed policy rule ID encoding.")
+        );
+        return;
+      }
       const parsed = await parseBoundedJsonBody(req);
       if (!parsed.ok || !parsed.data || typeof parsed.data !== "object") {
         this.sendJson(
@@ -1299,14 +1572,25 @@ export class SealdockHttpServer {
       pathname
     );
     if (pinMatch && method === "POST") {
-      const driftId = decodeURIComponent(pinMatch[1]!);
+      const driftId = safeDecodePathParam(pinMatch[1]!);
+      if (!driftId) {
+        this.sendJson(
+          res,
+          400,
+          errorResponse("BAD_REQUEST", "Malformed schema pin ID encoding.")
+        );
+        return;
+      }
       const action = pinMatch[2] as "repin" | "keep_frozen";
       const pin = daemon.schemaPinManager.getPinById(driftId);
       if (!pin) {
         this.sendJson(
           res,
           404,
-          errorResponse("SCHEMA_PIN_NOT_FOUND", `Schema pin "${driftId}" not found.`)
+          errorResponse(
+            "SCHEMA_PIN_NOT_FOUND",
+            `Schema pin "${driftId}" not found.`
+          )
         );
         return;
       }
@@ -1329,20 +1613,54 @@ export class SealdockHttpServer {
         return;
       }
 
-      try {
-        const repinned = daemon.schemaPinManager.acceptPinDrift(
-          pin.serverId,
-          pin.toolName,
-          pin.pendingSha256
+      // M-2: Enforce TOCTOU protection — client MUST explicitly supply the 64-hex expectedSha256
+      // that the human reviewer inspected; never auto-trust DB's latest pendingSha256!
+      const parsed = await parseBoundedJsonBody(req);
+      if (!parsed.ok || !parsed.data || typeof parsed.data !== "object") {
+        this.sendJson(
+          res,
+          parsed.ok ? 400 : parsed.status,
+          errorResponse(
+            "INVALID_EXPECTED_SHA256",
+            parsed.ok
+              ? "repin requires a JSON body with expectedSha256 (64-char hex digest)."
+              : parsed.error
+          )
         );
-        this.sendJson(res, 200, okResponse(repinned));
-      } catch (err) {
+        return;
+      }
+      const rawExpected = (parsed.data as { expectedSha256?: unknown })
+        .expectedSha256;
+      const expectedSha256 =
+        typeof rawExpected === "string" ? rawExpected.trim().toLowerCase() : "";
+      if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
         this.sendJson(
           res,
           400,
           errorResponse(
-            "REPIN_FAILED",
-            err instanceof Error ? err.message : "Re-pin failed."
+            "INVALID_EXPECTED_SHA256",
+            "expectedSha256 must be a valid 64-character lowercase hex SHA-256 digest."
+          )
+        );
+        return;
+      }
+
+      try {
+        const repinned = daemon.schemaPinManager.acceptPinDrift(
+          pin.serverId,
+          pin.toolName,
+          expectedSha256
+        );
+        this.sendJson(res, 200, okResponse(repinned));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Re-pin failed.";
+        const isMismatch = /mismatch|TOCTOU/i.test(msg);
+        this.sendJson(
+          res,
+          isMismatch ? 409 : 400,
+          errorResponse(
+            isMismatch ? "SCHEMA_DRIFT_TOCTOU_MISMATCH" : "REPIN_FAILED",
+            msg
           )
         );
       }
@@ -1462,7 +1780,15 @@ export class SealdockHttpServer {
 
     const channelPatchMatch = /^\/api\/channels\/([^/]+)$/.exec(pathname);
     if (channelPatchMatch && method === "PATCH") {
-      const channelId = decodeURIComponent(channelPatchMatch[1]!);
+      const channelId = safeDecodePathParam(channelPatchMatch[1]!);
+      if (!channelId) {
+        this.sendJson(
+          res,
+          400,
+          errorResponse("BAD_REQUEST", "Malformed channel ID encoding.")
+        );
+        return;
+      }
       const parsed = await parseBoundedJsonBody(req);
       if (!parsed.ok || !parsed.data || typeof parsed.data !== "object") {
         this.sendJson(
@@ -1512,7 +1838,15 @@ export class SealdockHttpServer {
 
     const channelTestMatch = /^\/api\/channels\/([^/]+)\/test$/.exec(pathname);
     if (channelTestMatch && method === "POST") {
-      const channelId = decodeURIComponent(channelTestMatch[1]!);
+      const channelId = safeDecodePathParam(channelTestMatch[1]!);
+      if (!channelId) {
+        this.sendJson(
+          res,
+          400,
+          errorResponse("BAD_REQUEST", "Malformed channel ID encoding.")
+        );
+        return;
+      }
       const ch = daemon.channelService.getDecryptedChannel(channelId);
       if (!ch) {
         this.sendJson(
@@ -1785,16 +2119,27 @@ export class SealdockHttpServer {
       approval.status === "pending" && Date.now() <= approval.expiresAt;
     const expSec = Math.floor(approval.expiresAt / 1000);
 
-    const onceToken = signHitlCallbackToken(
-      {
-        approvalId: approval.id,
-        decision: "approve_once",
-        expiresAtSec: expSec,
-      },
-      daemon.getHitlSubKey(),
-      { format: "web" }
-    );
-    const allow15mToken = !lock15m
+    // M-3: Never escalate a lower-privilege token into higher-privilege decision tokens!
+    // - `deny` token -> ONLY renders/mints `deny`
+    // - `approve_once` token -> renders/mints `approve_once` and `deny`
+    // - `approve_15m` token -> renders/mints `approve_once`, `approve_15m` (if !lock15m), and `deny`
+    const tokenScope = verified.payload.decision;
+    const canApproveOnce =
+      tokenScope === "approve_once" || tokenScope === "approve_15m";
+    const canApprove15m = tokenScope === "approve_15m" && !lock15m;
+
+    const onceToken = canApproveOnce
+      ? signHitlCallbackToken(
+          {
+            approvalId: approval.id,
+            decision: "approve_once",
+            expiresAtSec: expSec,
+          },
+          daemon.getHitlSubKey(),
+          { format: "web" }
+        )
+      : null;
+    const allow15mToken = canApprove15m
       ? signHitlCallbackToken(
           {
             approvalId: approval.id,
@@ -1821,11 +2166,15 @@ export class SealdockHttpServer {
 
     const actionHtml = isPending
       ? `<div class="actions">
-           <form method="POST" action="/approve">
-             <input type="hidden" name="token" value="${escapeHtml(onceToken)}" />
-             <input type="hidden" name="decision" value="approve_once" />
-             <button type="submit" class="btn-primary">✅ 仅批准本次</button>
-           </form>
+           ${
+             onceToken
+               ? `<form method="POST" action="/approve">
+                    <input type="hidden" name="token" value="${escapeHtml(onceToken)}" />
+                    <input type="hidden" name="decision" value="approve_once" />
+                    <button type="submit" class="btn-primary">✅ 仅批准本次</button>
+                  </form>`
+               : ""
+           }
            ${
              allow15mToken
                ? `<form method="POST" action="/approve">
@@ -1841,22 +2190,34 @@ export class SealdockHttpServer {
              <button type="submit" class="btn-danger">🛑 拒绝</button>
            </form>
          </div>`
-      : `<p><strong>该审批已结束，当前状态：</strong> ${escapeHtml(approval.status)}</p>`;
+      : `<p><strong>该审批已结束，当前状态：</strong> ${escapeHtml(sanitizeDisplayText(approval.status, { preserveNewlines: false }).text)}</p>`;
+
+    // M-1: Sanitize EVERY metadata field (visibly escaping BiDi overrides & invisible chars)
+    // before HTML escaping so mobile approval cards cannot be visually spoofed.
+    const safeField = (val: string): string =>
+      escapeHtml(
+        sanitizeDisplayText(val, { maxLength: 256, preserveNewlines: false })
+          .text
+      );
+    const safePreviewText = sanitizeDisplayText(
+      meta?.preview ?? "[REDACTED]",
+      { maxLength: 4096, preserveNewlines: true }
+    ).text;
 
     const html = renderHtmlShell(
-      `Sealdock 审批确认 · ${approval.toolName}`,
+      `Sealdock 审批确认 · ${sanitizeDisplayText(approval.toolName, { maxLength: 128, preserveNewlines: false }).text}`,
       `<h1>🔐 Sealdock HITL 审批确认页（GET 仅预览，需点击按钮 POST 执行）</h1>
        ${warnBanner}
        <div class="meta">
-         <div><strong>Approval ID:</strong> ${escapeHtml(approval.id)}</div>
-         <div><strong>Agent:</strong> ${escapeHtml(approval.agentId)}</div>
-         <div><strong>Server:</strong> ${escapeHtml(approval.serverId)}</div>
-         <div><strong>Tool:</strong> ${escapeHtml(approval.toolName)}</div>
-         <div><strong>Risk:</strong> ${escapeHtml(approval.riskLevel)}</div>
-         <div><strong>Args SHA-256:</strong> ${escapeHtml(approval.argsSha256)}</div>
-         <div><strong>Status:</strong> ${escapeHtml(approval.status)}</div>
+         <div><strong>Approval ID:</strong> ${safeField(approval.id)}</div>
+         <div><strong>Agent:</strong> ${safeField(approval.agentId)}</div>
+         <div><strong>Server:</strong> ${safeField(approval.serverId)}</div>
+         <div><strong>Tool:</strong> ${safeField(approval.toolName)}</div>
+         <div><strong>Risk:</strong> ${safeField(approval.riskLevel)}</div>
+         <div><strong>Args SHA-256:</strong> ${safeField(approval.argsSha256)}</div>
+         <div><strong>Status:</strong> ${safeField(approval.status)}</div>
        </div>
-       <pre><code>${escapeHtml(meta?.preview ?? "[REDACTED]")}</code></pre>
+       <pre><code>${escapeHtml(safePreviewText)}</code></pre>
        ${actionHtml}`
     );
 
@@ -1870,10 +2231,22 @@ export class SealdockHttpServer {
   ): Promise<void> {
     const parsed = await parseFormOrJsonBody(req);
     if (!parsed.ok) {
+      const extra = parsed.closeConnection
+        ? { Connection: "close" }
+        : undefined;
+      if (parsed.closeConnection) {
+        res.once("finish", () => {
+          req.socket.destroy();
+        });
+      }
       this.sendJson(
         res,
         parsed.status,
-        errorResponse("BAD_REQUEST", parsed.error)
+        errorResponse(
+          parsed.status === 413 ? "PAYLOAD_TOO_LARGE" : "BAD_REQUEST",
+          parsed.error
+        ),
+        extra
       );
       return;
     }
@@ -2031,9 +2404,28 @@ export class SealdockHttpServer {
       }
     };
 
-    let targetFile = resolveSafeFile(candidate);
-    let isIndexHtml = false;
+    // H-3: If candidate exists on disk and is a symlink or resolves outside realWebDistRoot,
+    // reject with 403 immediately — NEVER fall back to SPA index.html (200 OK)!
+    let candidateLstat: fs.Stats | null = null;
+    try {
+      candidateLstat = fs.lstatSync(candidate);
+    } catch {
+      candidateLstat = null;
+    }
 
+    let targetFile = resolveSafeFile(candidate);
+    if (candidateLstat !== null && (candidateLstat.isSymbolicLink() || targetFile === null)) {
+      if (!candidateLstat.isDirectory()) {
+        this.sendJson(
+          res,
+          403,
+          errorResponse("FORBIDDEN_ASSET", "Access to symlink or out-of-root asset is forbidden.")
+        );
+        return;
+      }
+    }
+
+    let isIndexHtml = false;
     if (!targetFile) {
       const hasExtension = path.extname(relativeReq).length > 0;
       if (!hasExtension && !relativeReq.startsWith("/assets/")) {

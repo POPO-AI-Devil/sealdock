@@ -20,11 +20,13 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "web-dist"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit"
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "prepack": "node -e \"import('node:fs').then(fs=>{if(!fs.existsSync('../web/dist/index.html')){throw new Error('Missing ../web/dist/index.html; run npm run build first');}fs.rmSync('web-dist',{recursive:true,force:true});fs.cpSync('../web/dist','web-dist',{recursive:true});})\""
   },
   "dependencies": {
     "@sealdock/core": "0.1.0",

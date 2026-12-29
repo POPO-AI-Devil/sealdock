@@ -10,6 +10,7 @@ import {
   TelegramApprovalAdapter,
   VaultService,
   checkPhysicalVolumeIsolation,
+  collectChannelSecrets,
   deriveSubKey,
   enforcePosixModeAndOwner,
   openDatabase,
@@ -371,6 +372,10 @@ export class SealdockDaemon {
           : this.settings.breakerMaxWritesPerMinute,
     };
     this.settings = next;
+    // M-4: Hot-update the live CircuitBreakerManager threshold immediately
+    this.circuitBreakerManager.setWriteStormMaxCalls(
+      next.breakerMaxWritesPerMinute
+    );
     writeRuntimeSettingsFile(this.settingsPath, next);
     return { ...next };
   }
@@ -480,7 +485,14 @@ export class SealdockDaemon {
             };
           },
           onPollError: (errMsg) => {
-            this.channelService.recordChannelStatus(ch.id, false, errMsg);
+            // L-4: Pass explicit channel secrets for defense-in-depth scrubbing
+            this.channelService.recordChannelStatus(
+              ch.id,
+              false,
+              errMsg,
+              Date.now(),
+              collectChannelSecrets(ch.provider, ch.config)
+            );
           },
         });
         this.telegramAdapters.set(ch.id, adapter);
@@ -726,9 +738,7 @@ export class SealdockDaemon {
           id: rpcId,
           error: {
             code: MCP_JSONRPC_ERROR_CODES.UPSTREAM_ERROR,
-            message: `Upstream "${server.slug}" failed on ${method}: ${
-              err instanceof Error ? err.message : "unknown error"
-            }`,
+            message: `Upstream "${server.slug}" failed on ${method}: ${this.scrubErrorMessage(err)}`,
           },
         };
       }
@@ -756,9 +766,7 @@ export class SealdockDaemon {
           id: rpcId,
           error: {
             code: MCP_JSONRPC_ERROR_CODES.UPSTREAM_ERROR,
-            message: `Upstream "${server.slug}" tools/list failed: ${
-              err instanceof Error ? err.message : "unknown error"
-            }`,
+            message: `Upstream "${server.slug}" tools/list failed: ${this.scrubErrorMessage(err)}`,
           },
         };
       }
@@ -1057,9 +1065,7 @@ export class SealdockDaemon {
           id: rpcId,
           error: {
             code: MCP_JSONRPC_ERROR_CODES.UPSTREAM_ERROR,
-            message: `Upstream "${server.slug}" invocation failed: ${
-              err instanceof Error ? err.message : "unknown error"
-            }`,
+            message: `Upstream "${server.slug}" invocation failed: ${this.scrubErrorMessage(err)}`,
           },
         };
       }
@@ -1073,6 +1079,15 @@ export class SealdockDaemon {
         message: `Unsupported MCP method "${method}".`,
       },
     };
+  }
+
+  private scrubErrorMessage(err: unknown): string {
+    const raw = err instanceof Error ? err.message : "unknown error";
+    try {
+      return this.scrubber.scrubText(raw).value;
+    } catch {
+      return "upstream error";
+    }
   }
 
   private recordAuditAndPublish(params: {

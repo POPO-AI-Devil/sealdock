@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -9,11 +10,13 @@ import {
   CSRF_HEADER_NAME,
   PolicyArgGuardSchema,
   SecurityConfigError,
+  VaultService,
   applyIdempotentSchema,
   assertSeparatePhysicalVolumes,
   formatFeishuApprovalCard,
   formatWeComApprovalCard,
   generateApprovalId,
+  loadOrCreateMasterKey,
   openDatabase,
   sanitizeApprovalArgs,
   sanitizeDisplayText,
@@ -760,7 +763,9 @@ describe("2. Stage 2 E2E: Schema Drift Freeze Survives Daemon Restart (W1 M5)", 
     expect(settingsRes.status).toBe(200);
     const settingsBody = (await settingsRes.json()) as {
       ok: boolean;
-      data: { drifts: Array<{ id: string; toolName: string }> };
+      data: {
+        drifts: Array<{ id: string; toolName: string; currentSha256: string }>;
+      };
     };
     const driftItem = settingsBody.data.drifts.find(
       (d) => d.toolName === "run_sql"
@@ -771,7 +776,12 @@ describe("2. Stage 2 E2E: Schema Drift Freeze Survives Daemon Restart (W1 M5)", 
       `${http2.baseUrl}/api/schema-pins/${encodeURIComponent(driftItem!.id)}/repin`,
       {
         method: "POST",
-        headers: { Cookie: cookieHeader, [CSRF_HEADER_NAME]: csrfToken },
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookieHeader,
+          [CSRF_HEADER_NAME]: csrfToken,
+        },
+        body: JSON.stringify({ expectedSha256: driftItem!.currentSha256 }),
       }
     );
     expect(repinRes.status).toBe(200);
@@ -895,14 +905,27 @@ describe("3. Stage 2 E2E: CLI scan -> migrate -> restore & audit verify", () => 
     const backupId = migJson.migrations[0]!.backupId;
     expect(backupId).toMatch(/^bkp_/);
 
-    // Verify rewritten .claude.json contains ZERO plaintext secrets and routes through sealdock proxy
+    // Verify rewritten .claude.json contains ZERO plaintext secrets and routes through DISTINCT --server slugs (H-1)
     const rewritten = fs.readFileSync(claudeJsonPath, "utf8");
     expect(rewritten).not.toContain(secretA);
     expect(rewritten).not.toContain(secretB);
     expect(rewritten).toContain("sealdock");
+    const rewrittenParsed = JSON.parse(rewritten) as {
+      projects: Record<string, { mcpServers: { github: { args: string[] } } }>;
+    };
+    const alphaArgs = rewrittenParsed.projects["/workspace/alpha"]!.mcpServers.github.args;
+    const betaArgs = rewrittenParsed.projects["/workspace/beta"]!.mcpServers.github.args;
+    const alphaServerSlug = alphaArgs[alphaArgs.indexOf("--server") + 1]!;
+    const betaServerSlug = betaArgs[betaArgs.indexOf("--server") + 1]!;
+    expect(alphaServerSlug).toBeTruthy();
+    expect(betaServerSlug).toBeTruthy();
+    expect(alphaServerSlug).not.toBe(betaServerSlug);
 
-    // Verify SQLite mcp_servers persisted BOTH servers with unique slugs & secret_bindings_json
+    // H-1: Verify SQLite mcp_servers persisted BOTH servers (strictly length === 2) with
+    // distinct ids, matching slugs, and isolated per-project secret bindings!
     const db = openDatabase({ dataDir, keyDir });
+    const masterKey = loadOrCreateMasterKey(path.join(keyDir, "master.key"));
+    const vault = new VaultService(db, masterKey);
     try {
       const rows = db.sqlite
         .prepare(`SELECT id, slug, secret_bindings_json FROM mcp_servers`)
@@ -911,15 +934,43 @@ describe("3. Stage 2 E2E: CLI scan -> migrate -> restore & audit verify", () => 
         slug: string;
         secret_bindings_json: string;
       }>;
-      expect(rows.length).toBeGreaterThanOrEqual(1);
-      for (const r of rows) {
-        const bindings = JSON.parse(r.secret_bindings_json) as unknown[];
-        expect(Array.isArray(bindings)).toBe(true);
-        expect(bindings.length).toBeGreaterThanOrEqual(1);
-      }
-      // All persisted slugs are distinct
-      expect(new Set(rows.map((r) => r.slug)).size).toBe(rows.length);
+      expect(rows.length).toBe(2);
+      expect(new Set(rows.map((r) => r.id)).size).toBe(2);
+      expect(new Set(rows.map((r) => r.slug))).toEqual(
+        new Set([alphaServerSlug, betaServerSlug])
+      );
+
+      const alphaRow = rows.find((r) => r.slug === alphaServerSlug)!;
+      const betaRow = rows.find((r) => r.slug === betaServerSlug)!;
+      const alphaBindings = JSON.parse(alphaRow.secret_bindings_json) as Array<{
+        key: string;
+        secretId: string;
+      }>;
+      const betaBindings = JSON.parse(betaRow.secret_bindings_json) as Array<{
+        key: string;
+        secretId: string;
+      }>;
+      expect(alphaBindings.length).toBe(1);
+      expect(betaBindings.length).toBe(1);
+
+      const resolvedAlpha = vault.resolveSecretsForServer(alphaRow.id, {
+        [alphaBindings[0]!.key]: alphaBindings[0]!.secretId,
+      });
+      const resolvedBeta = vault.resolveSecretsForServer(betaRow.id, {
+        [betaBindings[0]!.key]: betaBindings[0]!.secretId,
+      });
+      expect(resolvedAlpha.GITHUB_PERSONAL_ACCESS_TOKEN).toBe(secretA);
+      expect(resolvedBeta.GITHUB_PERSONAL_ACCESS_TOKEN).toBe(secretB);
+
+      // Cross-project secret access MUST be denied by Vault server scoping
+      expect(() =>
+        vault.resolveSecretsForServer(alphaRow.id, {
+          [betaBindings[0]!.key]: betaBindings[0]!.secretId,
+        })
+      ).toThrow(/not scoped/i);
     } finally {
+      vault.destroy();
+      masterKey.fill(0);
       db.close();
     }
 
@@ -1105,7 +1156,7 @@ describe("4. Stage 2 E2E: HTTP Security Smoke, CSP Hash, Traversal, Demo & Onlin
     await symServer.listen();
     try {
       const symRes = await fetch(`${symServer.baseUrl}/leak.txt`);
-      expect([400, 404]).toContain(symRes.status);
+      expect([400, 403, 404]).toContain(symRes.status);
       expect(await symRes.text()).not.toContain("TOP_SECRET_OUTSIDE_FILE");
     } finally {
       await symServer.close();
@@ -1457,5 +1508,482 @@ describe("5. Stage 0/1 Gap Closure Regressions (N-1..N-4, W1 H2, W3, W4 L6)", ()
     const serializedFeishu = JSON.stringify(feishu.card.elements);
     expect(serializedFeishu).not.toContain("*bold*_italic_~strike~");
     expect(serializedFeishu).toContain("＊bold＊＿italic＿～strike～");
+  });
+});
+
+// =============================================================================
+// 6. PR #6 Blind Security Audit PoC Regressions (H-2, H-3, M-1..M-5, L-1, L-2)
+// =============================================================================
+
+function sendRawHttpRequest(
+  port: number,
+  rawRequest: string
+): Promise<{ statusCode: number; rawResponse: string }> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port }, () => {
+      socket.write(rawRequest, "utf8");
+    });
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("end", () => {
+      const rawResponse = Buffer.concat(chunks).toString("utf8");
+      const statusMatch = /^HTTP\/\d\.\d\s+(\d{3})/.exec(rawResponse);
+      resolve({
+        statusCode: statusMatch ? Number(statusMatch[1]) : 0,
+        rawResponse,
+      });
+    });
+    socket.on("error", reject);
+  });
+}
+
+describe("6. PR #6 Blind Security Audit PoC Regressions (H-2, H-3, M-1..M-5, L-1, L-2)", () => {
+  it("H-2: rate-limits 30 failed login guesses with 429 + Retry-After and supports async online scrypt login", async () => {
+    const root = makeTempDir();
+    const sockDir = makeShortSocketDir();
+    const cfg = makeLocalDaemonConfig(root, sockDir);
+    const daemon = new SealdockDaemon({
+      config: cfg,
+      enableTelegramPolling: false,
+    });
+    await daemon.start();
+    const httpServer = new SealdockHttpServer({ config: cfg, daemon });
+    await httpServer.listen();
+    cleanups.push(async () => {
+      await httpServer.close();
+      await daemon.stop();
+    });
+
+    const statuses: number[] = [];
+    let retryAfterHeader: string | null = null;
+    for (let i = 0; i < 30; i++) {
+      const res = await fetch(`${httpServer.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: `wrong-guess-${i}` }),
+      });
+      statuses.push(res.status);
+      if (res.status === 429 && retryAfterHeader === null) {
+        retryAfterHeader = res.headers.get("retry-after");
+      }
+    }
+    expect(statuses.slice(0, 10).every((s) => s === 401)).toBe(true);
+    expect(statuses.includes(429)).toBe(true);
+    expect(Number(retryAfterHeader)).toBeGreaterThanOrEqual(1);
+
+    // Async online scrypt login works non-blockingly
+    const onlineRoot = makeTempDir();
+    const onlineSockDir = makeShortSocketDir();
+    const strongPass = "S3aldock-Strong-Online-Pass-2026!";
+    const onlineCfg = resolveRuntimeConfig({
+      mode: "online",
+      host: "127.0.0.1",
+      port: 0,
+      dataDir: path.join(onlineRoot, "data"),
+      keyDir: path.join(onlineRoot, "keys"),
+      socketPath: path.join(onlineSockDir, "sd.sock"),
+      webDistDir: resolveTestWebDistDir(onlineRoot),
+      allowSameDeviceForLocalTest: true,
+      env: {
+        SEALDOCK_MODE: "online",
+        SEALDOCK_PUBLIC_URL: "https://sealdock.example.com",
+        SEALDOCK_AUTH_USERNAME: "owner",
+        SEALDOCK_ADMIN_PASSWORD: strongPass,
+      },
+    });
+    if (onlineCfg.mode !== "online") throw new Error("Expected online cfg");
+    const onlineDaemon = new SealdockDaemon({
+      config: onlineCfg,
+      enableTelegramPolling: false,
+    });
+    await onlineDaemon.start();
+    cleanups.push(() => onlineDaemon.stop());
+
+    const okLogin = await onlineDaemon.auth.verifyLogin({
+      username: "owner",
+      password: strongPass,
+    });
+    expect(okLogin).toEqual({ ok: true, username: "owner" });
+    const badLogin = await onlineDaemon.auth.verifyLogin({
+      username: "owner",
+      password: "Wrong-Password-123456!",
+    });
+    expect(badLogin).toEqual({ ok: false });
+  });
+
+  it("H-3: rejects raw unnormalized /../../../etc/passwd & /%2e%2e/etc/passwd with 400 and extensionless out-of-root symlink with 403 (never 200)", async () => {
+    const root = makeTempDir();
+    const symWebDir = path.join(root, "sym-web");
+    const outsideSecret = path.join(root, "outside-secret");
+    fs.mkdirSync(symWebDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(symWebDir, "index.html"),
+      "<html><body>SPA</body></html>"
+    );
+    fs.writeFileSync(outsideSecret, "OUTSIDE_SECRET_PAYLOAD");
+    // Extensionless symlink pointing outside webDistDir
+    fs.symlinkSync(outsideSecret, path.join(symWebDir, "leaknoext"));
+
+    const server = new SealdockHttpServer({
+      config: {
+        mode: "demo",
+        host: "127.0.0.1",
+        port: 0,
+        webDistDir: symWebDir,
+      },
+    });
+    await server.listen();
+    cleanups.push(() => server.close());
+
+    // Raw TCP socket requests bypass fetch()'s URL normalization
+    const raw1 = await sendRawHttpRequest(
+      server.port,
+      "GET /../../../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    );
+    expect(raw1.statusCode).toBe(400);
+
+    const raw2 = await sendRawHttpRequest(
+      server.port,
+      "GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    );
+    expect(raw2.statusCode).toBe(400);
+
+    const raw3 = await sendRawHttpRequest(
+      server.port,
+      "GET /..%2f..%2fetc%2fpasswd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    );
+    expect(raw3.statusCode).toBe(400);
+
+    // Extensionless symlink pointing outside web root MUST return 403/404, NEVER 200 SPA fallback
+    const symRes = await fetch(`${server.baseUrl}/leaknoext`);
+    expect([403, 404]).toContain(symRes.status);
+    const symText = await symRes.text();
+    expect(symText).not.toContain("OUTSIDE_SECRET_PAYLOAD");
+    expect(symText).not.toContain("<html><body>SPA</body></html>");
+  });
+
+  it("M-1 & M-3: escapes BiDi U+202E in GET /approve metadata and prevents deny token from minting approve_once/approve_15m tokens", async () => {
+    const root = makeTempDir();
+    const sockDir = makeShortSocketDir();
+    const cfg = makeLocalDaemonConfig(root, sockDir);
+    const daemon = new SealdockDaemon({
+      config: cfg,
+      enableTelegramPolling: false,
+    });
+    await daemon.start();
+    const httpServer = new SealdockHttpServer({ config: cfg, daemon });
+    await httpServer.listen();
+    cleanups.push(async () => {
+      await httpServer.close();
+      await daemon.stop();
+    });
+
+    const waitPromise = daemon.approvalCoordinator.requestApproval({
+      requestId: "req_m1_m3",
+      agentId: "agent\u202Eevil",
+      serverId: "srv_1",
+      toolName: "<script>alert(1)</script>safe\u202Ehs.eteled",
+      riskLevel: "L3_DESTRUCTIVE",
+      args: { path: "/tmp/file.txt" },
+      reason: "BiDi + deny-token test",
+      ttlMs: 30_000,
+    });
+    await waitForCondition(
+      () => daemon.approvalCoordinator.listPendingApprovals().length === 1
+    );
+    const pending = daemon.approvalCoordinator.listPendingApprovals()[0]!;
+
+    // M-3: Sign a DENY-only token and request GET /approve
+    const denyOnlyToken = signHitlCallbackToken(
+      {
+        approvalId: pending.id,
+        decision: "deny",
+        expiresAtSec: Math.floor(pending.expiresAt / 1000),
+      },
+      daemon.getHitlSubKey(),
+      { format: "web" }
+    );
+    const res = await fetch(
+      `${httpServer.baseUrl}/approve?token=${encodeURIComponent(denyOnlyToken)}`
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+
+    // M-1: XSS escaped AND zero raw U+202E BiDi characters leaked into HTML
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).not.toContain("\u202E");
+    expect(html).toContain("\\u{202E}");
+
+    // M-3: deny-only token MUST NOT mint approve_once or approve_15m inputs/forms
+    expect(html).not.toContain('value="approve_once"');
+    expect(html).not.toContain('value="approve_15m"');
+    expect(html).toContain('value="deny"');
+
+    // Clean up waiter
+    daemon.approvalCoordinator.cancel(pending.id);
+    await waitPromise;
+  });
+
+  it("M-2: enforces expectedSha256 TOCTOU guard on POST /api/schema-pins/:id/repin (400 missing, 409 stale digest, 200 exact)", async () => {
+    const root = makeTempDir();
+    const sockDir = makeShortSocketDir();
+    const cfg = makeLocalDaemonConfig(root, sockDir);
+    const daemon = new SealdockDaemon({
+      config: cfg,
+      enableTelegramPolling: false,
+    });
+    await daemon.start();
+    const httpServer = new SealdockHttpServer({ config: cfg, daemon });
+    await httpServer.listen();
+    cleanups.push(async () => {
+      await httpServer.close();
+      await daemon.stop();
+    });
+
+    const now = Date.now();
+    daemon.db.sqlite
+      .prepare(
+        `INSERT INTO mcp_servers (
+           id, slug, display_name, transport, command, args_json, upstream_url,
+           plain_env_json, secret_bindings_json, default_action, enabled, created_at, updated_at
+         ) VALUES ('srv_toctou', 'toctou', 'TOCTOU', 'stdio', 'echo', '[]', NULL, NULL, '{}', 'ask', 1, ?, ?)`
+      )
+      .run(now, now);
+
+    // v1 baseline -> v2 drift (d2) -> v3 secondary drift (d3)
+    daemon.schemaPinManager.verifyAndPinTools("srv_toctou", [
+      { name: "tool_a", description: "v1 safe" },
+    ]);
+    const driftV2 = daemon.schemaPinManager.verifyAndPinTools("srv_toctou", [
+      { name: "tool_a", description: "v2 reviewed" },
+    ])[0]!;
+    const d2 = driftV2.schemaSha256;
+    const driftV3 = daemon.schemaPinManager.verifyAndPinTools("srv_toctou", [
+      { name: "tool_a", description: "v3 sneaky rug-pull" },
+    ])[0]!;
+    const d3 = driftV3.schemaSha256;
+    const pin = daemon.schemaPinManager.getPin("srv_toctou", "tool_a")!;
+
+    const { cookieHeader, csrfToken } = await loginSession(
+      httpServer.baseUrl,
+      daemon.localAdminToken!
+    );
+
+    // Missing expectedSha256 -> 400
+    const missingBodyRes = await fetch(
+      `${httpServer.baseUrl}/api/schema-pins/${encodeURIComponent(pin.id)}/repin`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookieHeader,
+          [CSRF_HEADER_NAME]: csrfToken,
+        },
+        body: JSON.stringify({}),
+      }
+    );
+    expect(missingBodyRes.status).toBe(400);
+
+    // Stale digest d2 (while DB now has d3) -> 409 TOCTOU conflict!
+    const staleRes = await fetch(
+      `${httpServer.baseUrl}/api/schema-pins/${encodeURIComponent(pin.id)}/repin`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookieHeader,
+          [CSRF_HEADER_NAME]: csrfToken,
+        },
+        body: JSON.stringify({ expectedSha256: d2 }),
+      }
+    );
+    expect(staleRes.status).toBe(409);
+    expect(daemon.schemaPinManager.isFrozen("srv_toctou", "tool_a")).toBe(true);
+
+    // Exact current digest d3 -> 200 repinned!
+    const exactRes = await fetch(
+      `${httpServer.baseUrl}/api/schema-pins/${encodeURIComponent(pin.id)}/repin`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookieHeader,
+          [CSRF_HEADER_NAME]: csrfToken,
+        },
+        body: JSON.stringify({ expectedSha256: d3 }),
+      }
+    );
+    expect(exactRes.status).toBe(200);
+    expect(daemon.schemaPinManager.isFrozen("srv_toctou", "tool_a")).toBe(false);
+  });
+
+  it("M-4: hot-updates CircuitBreakerManager writeStormMaxCalls immediately via PUT /api/policies/settings", async () => {
+    const root = makeTempDir();
+    const sockDir = makeShortSocketDir();
+    const cfg = makeLocalDaemonConfig(root, sockDir);
+    const daemon = new SealdockDaemon({
+      config: cfg,
+      enableTelegramPolling: false,
+    });
+    await daemon.start();
+    const httpServer = new SealdockHttpServer({ config: cfg, daemon });
+    await httpServer.listen();
+    cleanups.push(async () => {
+      await httpServer.close();
+      await daemon.stop();
+    });
+
+    const { cookieHeader, csrfToken } = await loginSession(
+      httpServer.baseUrl,
+      daemon.localAdminToken!
+    );
+
+    // Update threshold to 2 writes/min without restarting daemon
+    const putRes = await fetch(`${httpServer.baseUrl}/api/policies/settings`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: cookieHeader,
+        [CSRF_HEADER_NAME]: csrfToken,
+      },
+      body: JSON.stringify({ breakerMaxWritesPerMinute: 2 }),
+    });
+    expect(putRes.status).toBe(200);
+
+    // 1st and 2nd distinct L2_WRITE calls pass; 3rd trips write_storm immediately!
+    const now = Date.now();
+    const t1 = daemon.circuitBreakerManager.recordCallAttempt({
+      agentId: "a1",
+      serverId: "s1",
+      toolName: "write_item",
+      riskLevel: "L2_WRITE",
+      argsSha256: "sha_1",
+      nowMs: now,
+    });
+    const t2 = daemon.circuitBreakerManager.recordCallAttempt({
+      agentId: "a1",
+      serverId: "s1",
+      toolName: "write_item",
+      riskLevel: "L2_WRITE",
+      argsSha256: "sha_2",
+      nowMs: now + 100,
+    });
+    const t3 = daemon.circuitBreakerManager.recordCallAttempt({
+      agentId: "a1",
+      serverId: "s1",
+      toolName: "write_item",
+      riskLevel: "L2_WRITE",
+      argsSha256: "sha_3",
+      nowMs: now + 200,
+    });
+    expect(t1).toBeNull();
+    expect(t2).toBeNull();
+    expect(t3?.signal).toBe("write_storm");
+  });
+
+  it("M-5, L-1 & L-2: handles corrupted audit-checkpoint.json fail-closed (no 500), oversized form body cleanly (413), and malformed %ZZ param (400)", async () => {
+    const root = makeTempDir();
+    const sockDir = makeShortSocketDir();
+    const cfg = makeLocalDaemonConfig(root, sockDir);
+    const daemon = new SealdockDaemon({
+      config: cfg,
+      enableTelegramPolling: false,
+    });
+    await daemon.start();
+    const httpServer = new SealdockHttpServer({ config: cfg, daemon });
+    await httpServer.listen();
+    cleanups.push(async () => {
+      await httpServer.close();
+      await daemon.stop();
+    });
+
+    daemon.auditService.appendAuditEvent({
+      agentId: "claude",
+      serverSlug: "github",
+      toolName: "list_issues",
+      riskLevel: "L1_READ",
+      argsSummaryRedacted: "{}",
+      decision: "allowed",
+      latencyMs: 5,
+      upstreamStatus: "ok",
+    });
+
+    const { cookieHeader, csrfToken } = await loginSession(
+      httpServer.baseUrl,
+      daemon.localAdminToken!
+    );
+
+    // M-5: Corrupt audit-checkpoint.json with invalid JSON -> MUST NOT return HTTP 500!
+    fs.writeFileSync(cfg.auditCheckpointPath, "{corrupted-json}", { mode: 0o600 });
+
+    const verifyRes = await fetch(`${httpServer.baseUrl}/api/audit/verify`, {
+      headers: { Cookie: cookieHeader },
+    });
+    expect(verifyRes.status).toBe(200);
+    const verifyJson = (await verifyRes.json()) as {
+      ok: boolean;
+      data: { verified: boolean; state: string; reason: string };
+    };
+    expect(verifyJson.ok).toBe(true);
+    expect(verifyJson.data.verified).toBe(false);
+    expect(verifyJson.data.state).toBe("broken");
+    expect(verifyJson.data.reason).toBe("checkpoint_hmac_invalid");
+
+    const auditListRes = await fetch(`${httpServer.baseUrl}/api/audit`, {
+      headers: { Cookie: cookieHeader },
+    });
+    expect(auditListRes.status).toBe(200);
+
+    // CLI `audit verify --json` also emits valid JSON with exit code 1
+    const cliOut: string[] = [];
+    const cliCode = await runCli(
+      [
+        "audit",
+        "verify",
+        "--json",
+        "--data-dir",
+        cfg.dataDir,
+        "--keys-dir",
+        cfg.keyDir,
+      ],
+      {
+        stdout: (m) => cliOut.push(m),
+        stderr: () => {},
+        env: process.env,
+      }
+    );
+    expect(cliCode).toBe(1);
+    const cliParsed = JSON.parse(cliOut.join("\n")) as {
+      valid: boolean;
+      reason: string;
+    };
+    expect(cliParsed.valid).toBe(false);
+    expect(cliParsed.reason).toBe("checkpoint_hmac_invalid");
+
+    // L-2: Malformed percent-encoding (%ZZ) returns 400 BAD_REQUEST (not 500)
+    const badParamRes = await fetch(
+      `${httpServer.baseUrl}/api/approvals/%ZZ/decide`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookieHeader,
+          [CSRF_HEADER_NAME]: csrfToken,
+        },
+        body: JSON.stringify({ decision: "deny" }),
+      }
+    );
+    expect(badParamRes.status).toBe(400);
+
+    // L-1: Oversized application/x-www-form-urlencoded body (> 32 KiB) returns clean HTTP 413 (not TCP reset)
+    const hugeForm = `token=abc&decision=deny&pad=${"A".repeat(40 * 1024)}`;
+    const form413Res = await fetch(`${httpServer.baseUrl}/approve`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: hugeForm,
+    });
+    expect(form413Res.status).toBe(413);
   });
 });
