@@ -265,8 +265,17 @@ const SQL_DANGEROUS_FUNCTION_PREFIXES: readonly string[] = [
   "lo_",
   "dblink",
   "pg_read_",
+  "pg_ls_",
+  "pg_stat_reset",
+  "pg_logical_",
+  "pg_notify",
   "pg_advisory",
   "pg_largeobject",
+  "query_to_xml",
+  "cursor_to_xml",
+  "table_to_xml",
+  "database_to_xml",
+  "schema_to_xml",
   "xp_",
   "sp_",
   "sys_",
@@ -391,13 +400,32 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
       continue;
     }
 
-    // Double-quoted or backtick identifier (preserve identifier value to catch quoted dangerous functions)
+    // NEW-H1: Reject PostgreSQL Unicode escape literals/identifiers (`U&"..."`, `U&'...'`)
+    if (
+      (ch === "U" || ch === "u") &&
+      next === "&" &&
+      i + 2 < len &&
+      (trimmed[i + 2] === '"' || trimmed[i + 2] === "'")
+    ) {
+      pushReason("sql_unicode_escape_rejected");
+      i += 2;
+      continue;
+    }
+
+    // Double-quoted or backtick identifier (preserve identifier value to catch quoted dangerous functions).
+    // NEW-C1: Fail-Closed on ANY backslash inside double-quoted/backtick tokens (blocks MySQL default-mode `\"` escape bypass).
     if (ch === '"' || ch === "`") {
       const quote = ch;
       i += 1;
       let closed = false;
       let identValue = "";
       while (i < len) {
+        if (trimmed[i] === "\\") {
+          pushReason("sql_backslash_in_identifier_ambiguous");
+          identValue += "\\";
+          i += 1;
+          continue;
+        }
         if (trimmed[i] === quote) {
           if (i + 1 < len && trimmed[i + 1] === quote) {
             identValue += quote;
@@ -457,6 +485,9 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
       }
       const word = trimmed.slice(start, i).toUpperCase();
       tokens.push({ type: "word", value: word });
+      if (word === "UESCAPE") {
+        pushReason("sql_unicode_escape_rejected");
+      }
       if (SQL_FORBIDDEN_KEYWORDS.has(word)) {
         pushKeyword(word);
       }
@@ -730,7 +761,8 @@ function expandNormalizedCandidates(raw: string): string[] {
   };
 
   addNormalized(decoded);
-  for (const part of decoded.split(/\s+/)) {
+  // NEW-M1: Split on shell metacharacters (`;`, `|`, `&`, `()`, `<>`, backtick, `,`) in addition to whitespace
+  for (const part of decoded.split(/[\s;|&()<>`,]+/)) {
     if (part) addNormalized(part);
   }
 
@@ -876,9 +908,20 @@ function parseArgGuard(rawJson: string | null): ParsedArgGuardResult {
   try {
     const parsed: unknown = JSON.parse(rawJson);
     const result = StrictPolicyArgGuardSchema.safeParse(parsed);
-    return result.success
-      ? { status: "valid", guard: result.data }
-      : { status: "invalid" };
+    if (!result.success) {
+      return { status: "invalid" };
+    }
+    // NEW-M2: Pre-validate every argRegexDeny pattern so invalid regexes fail closed via H2
+    if (result.data.argRegexDeny) {
+      for (const pattern of result.data.argRegexDeny) {
+        try {
+          new RegExp(pattern, "i");
+        } catch {
+          return { status: "invalid" };
+        }
+      }
+    }
+    return { status: "valid", guard: result.data };
   } catch {
     return { status: "invalid" };
   }

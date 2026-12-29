@@ -2456,4 +2456,251 @@ rl.on("line", (line) => {
       await server.close();
     }
   });
+
+  it("NEW-C1 & NEW-H1: blocks MySQL double-quote backslash bypass, PG U& Unicode escape identifiers/UESCAPE, and additional PG side-effect function families", () => {
+    const db = createTestDb();
+    seedServer(db, "srv_sql", "sql");
+    seedRule(db, {
+      id: "allow_sql_readonly",
+      serverId: "srv_sql",
+      toolPattern: "pg_query",
+      argGuard: { sqlMode: "read_only" },
+      action: "allow",
+    });
+
+    const engine = new PolicyEngine(db);
+
+    // NEW-C1: MySQL default-mode double-quote & backtick backslash bypasses
+    const dblQuoteBypasses = [
+      'SELECT "a\\" = "; DROP TABLE users; -- "',
+      'SELECT "a\\" = "; DROP TABLE users; #"',
+      'SELECT "a\\" = "; DELETE FROM accounts WHERE 1=1; -- "',
+      "SELECT `col\\` FROM users",
+    ];
+    for (const sql of dblQuoteBypasses) {
+      const analysis = analyzeSqlStatement(sql);
+      expect(analysis.classification, `NEW-C1 failed for: ${sql}`).toBe(
+        "write_or_ddl"
+      );
+      expect(analysis.reasons).toContain(
+        "sql_backslash_in_identifier_ambiguous"
+      );
+      const evalRes = engine.evaluate({
+        agentId: "claude",
+        serverId: "srv_sql",
+        toolName: "pg_query",
+        args: { sql },
+      });
+      expect(evalRes.action, `NEW-C1 allow bypass for: ${sql}`).toBe("ask");
+      expect(evalRes.riskLevel).toBe("L3_DESTRUCTIVE");
+    }
+
+    // NEW-H1: PostgreSQL U&"..." / U&'...' / UESCAPE Unicode identifier & literal bypasses
+    const unicodeEscapeBypasses = [
+      `SELECT U&"\\0064blink_exec"('dbname=prod', 'DROP TABLE users')`,
+      `SELECT u&"\\0070g_sleep"(10)`,
+      `SELECT U&"\\006co_import"('/etc/passwd')`,
+      `SELECT U&"!0064blink_exec" UESCAPE '!' ('dbname=prod', 'DROP TABLE users')`,
+      `SELECT U&'!0041' UESCAPE '!'`,
+    ];
+    for (const sql of unicodeEscapeBypasses) {
+      const analysis = analyzeSqlStatement(sql);
+      expect(analysis.classification, `NEW-H1 unicode failed for: ${sql}`).toBe(
+        "write_or_ddl"
+      );
+      expect(analysis.reasons).toContain("sql_unicode_escape_rejected");
+      const evalRes = engine.evaluate({
+        agentId: "claude",
+        serverId: "srv_sql",
+        toolName: "pg_query",
+        args: { sql },
+      });
+      expect(evalRes.action).toBe("ask");
+      expect(evalRes.riskLevel).toBe("L3_DESTRUCTIVE");
+    }
+
+    // NEW-H1: Additional PG dangerous function families (xmlschema, pg_ls_*, pg_stat_reset*, pg_logical_*, pg_notify)
+    const extraPgFunctions = [
+      "SELECT query_to_xmlschema('DROP TABLE users', true, true, '')",
+      "SELECT cursor_to_xmlschema('c', true, true, '')",
+      "SELECT table_to_xmlschema('users', true, true, '')",
+      "SELECT database_to_xmlschema(true, true, '')",
+      "SELECT schema_to_xml('public', true, true, '')",
+      "SELECT schema_to_xml_and_xmlschema('public', true, true, '')",
+      "SELECT pg_ls_logdir()",
+      "SELECT pg_ls_waldir()",
+      "SELECT pg_ls_tmpdir()",
+      "SELECT pg_notify('ch', 'payload')",
+      "SELECT pg_stat_reset()",
+      "SELECT pg_stat_reset_shared('bgwriter')",
+      "SELECT pg_logical_emit_message(true, 'p', 'm')",
+      "SELECT pg_logical_slot_get_changes('slot', NULL, NULL)",
+    ];
+    for (const sql of extraPgFunctions) {
+      const analysis = analyzeSqlStatement(sql);
+      expect(analysis.classification, `NEW-H1 fn failed for: ${sql}`).toBe(
+        "write_or_ddl"
+      );
+      const evalRes = engine.evaluate({
+        agentId: "claude",
+        serverId: "srv_sql",
+        toolName: "pg_query",
+        args: { sql },
+      });
+      expect(evalRes.action, `NEW-H1 allow bypass for: ${sql}`).toBe("ask");
+      expect(evalRes.riskLevel).toBe("L3_DESTRUCTIVE");
+    }
+  });
+
+  it("NEW-M1 & NEW-M2: blocks shell-metacharacter sensitive path bypasses and fails closed on invalid argRegexDeny regexes", () => {
+    const db = createTestDb();
+    seedServer(db, "srv_sh", "shell");
+    const now = Date.now();
+
+    // NEW-M1: Shell metacharacters (; | & () <> `) around sensitive paths
+    const engine = new PolicyEngine(db);
+    for (const cmd of [
+      "cat /etc/shadow;id",
+      "$(cat /etc/shadow)",
+      "cat .env|base64",
+      "cat /etc/shadow&&echo 1",
+      "cat</etc/shadow",
+      "echo `cat ~/.ssh/id_rsa`",
+    ]) {
+      const res = engine.evaluate({
+        agentId: "claude",
+        serverId: "srv_sh",
+        toolName: "run_cmd",
+        args: { cmd },
+      });
+      expect(res.action, `NEW-M1 missed: ${cmd}`).toBe("deny");
+      expect(res.layer).toBe("explicit_deny");
+    }
+
+    // NEW-M2: Invalid regex in argRegexDeny MUST fail closed (allow -> no match; deny/ask -> match)
+    db.sqlite
+      .prepare(
+        `INSERT INTO policy_rules (
+           id, priority, agent_pattern, server_id, tool_pattern,
+           arg_guard_json, action, approval_ttl_sec, enabled, note, created_at
+         ) VALUES
+           ('allow_bad_regex', 10, '*', 'srv_re_allow', 'read_doc', '{"argRegexDeny":["[unclosed"]}', 'allow', 120, 1, NULL, ?),
+           ('deny_bad_regex', 10, '*', 'srv_re_deny', 'read_doc', '{"argRegexDeny":["(unclosed"]}', 'deny', 120, 1, NULL, ?),
+           ('ask_bad_regex', 10, '*', 'srv_re_ask', 'read_doc', '{"argRegexDeny":["*invalid"]}', 'ask', 120, 1, NULL, ?)`
+      )
+      .run(now, now, now);
+
+    const allowBadRe = engine.evaluate({
+      agentId: "claude",
+      serverId: "srv_re_allow",
+      toolName: "read_doc",
+      args: { path: "/workspace/ok.txt" },
+      mode: "strict",
+    });
+    expect(allowBadRe.action).toBe("deny");
+    expect(allowBadRe.layer).toBe("fallback");
+
+    const denyBadRe = engine.evaluate({
+      agentId: "claude",
+      serverId: "srv_re_deny",
+      toolName: "read_doc",
+      args: { path: "/workspace/ok.txt" },
+    });
+    expect(denyBadRe.action).toBe("deny");
+    expect(denyBadRe.matchedRuleId).toBe("deny_bad_regex");
+
+    const askBadRe = engine.evaluate({
+      agentId: "claude",
+      serverId: "srv_re_ask",
+      toolName: "read_doc",
+      args: { path: "/workspace/ok.txt" },
+    });
+    expect(askBadRe.action).toBe("ask");
+    expect(askBadRe.matchedRuleId).toBe("ask_bad_regex");
+  });
+
+  it("NEW-L1: StdioBridge rejects duplicate in-flight JSON-RPC id without clobbering the first request controller", async () => {
+    const dir = makeTempDir("sd-bridge-dup-");
+    const socketPath = path.join(dir, "bridge-dup.sock");
+    let releaseFirst: (() => void) | undefined;
+    let firstAborted = false;
+
+    const ipcServer = new IpcServer({
+      socketPath,
+      handler: async (ipcReq) => {
+        ipcReq.signal.addEventListener("abort", () => {
+          firstAborted = true;
+        });
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+          ipcReq.signal.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+        return {
+          jsonrpc: "2.0",
+          id: ipcReq.request.id ?? null,
+          result: { ok: !firstAborted },
+        };
+      },
+    });
+    await ipcServer.listen();
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const received: Array<Record<string, unknown>> = [];
+    let partial = "";
+    stdout.on("data", (chunk: Buffer) => {
+      partial += chunk.toString("utf8");
+      const lines = partial.split("\n");
+      partial = lines.pop() ?? "";
+      for (const l of lines) {
+        if (l.trim()) received.push(JSON.parse(l) as Record<string, unknown>);
+      }
+    });
+
+    const ipcClient = new IpcClient({
+      socketPath,
+      token: ipcServer.ephemeralToken,
+    });
+    const bridge = new StdioBridge({
+      ipcClient,
+      agentId: "cursor",
+      serverSlug: "pg",
+      input: stdin,
+      output: stdout,
+    });
+    bridge.start();
+
+    try {
+      // Send two concurrent requests with identical RPC id 55 (and string "55")
+      stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 55, method: "tools/list" })}\n`
+      );
+      await waitMs(30);
+      stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: "55", method: "tools/list" })}\n`
+      );
+      await waitMs(30);
+
+      // Duplicate request immediately rejected with INVALID_REQUEST (-32600)
+      const dupErr = received.find(
+        (m) =>
+          m.error &&
+          (m.error as Record<string, unknown>).code ===
+            MCP_JSONRPC_ERROR_CODES.INVALID_REQUEST
+      );
+      expect(dupErr).toBeDefined();
+      expect(firstAborted).toBe(false);
+
+      // First request still completes normally when released
+      releaseFirst?.();
+      await waitMs(40);
+      const okRes = received.find((m) => m.id === 55 && "result" in m);
+      expect(okRes).toBeDefined();
+    } finally {
+      bridge.stop();
+      await ipcServer.close();
+    }
+  });
 });

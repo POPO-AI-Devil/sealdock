@@ -176,6 +176,20 @@ export class StdioBridge {
 
     const isNotification = request.id === undefined;
     const rpcKey = isNotification ? null : String(request.id);
+
+    // NEW-L1: Reject duplicate in-flight JSON-RPC id on the same stdio stream (symmetric with IPC L2)
+    if (rpcKey !== null && this.inFlightByRpcId.has(rpcKey)) {
+      this.writeJsonLine({
+        jsonrpc: "2.0",
+        id: request.id ?? null,
+        error: {
+          code: MCP_JSONRPC_ERROR_CODES.INVALID_REQUEST,
+          message: "Duplicate in-flight JSON-RPC request id rejected.",
+        },
+      });
+      return;
+    }
+
     const controller = new AbortController();
     if (rpcKey !== null) {
       this.inFlightByRpcId.set(rpcKey, controller);
@@ -199,7 +213,9 @@ export class StdioBridge {
       })
       .then((response) => {
         if (rpcKey !== null) {
-          this.inFlightByRpcId.delete(rpcKey);
+          if (this.inFlightByRpcId.get(rpcKey) === controller) {
+            this.inFlightByRpcId.delete(rpcKey);
+          }
           this.writeJsonLine({
             ...response,
             id: request.id ?? null,
@@ -208,7 +224,9 @@ export class StdioBridge {
       })
       .catch(() => {
         if (rpcKey !== null) {
-          this.inFlightByRpcId.delete(rpcKey);
+          if (this.inFlightByRpcId.get(rpcKey) === controller) {
+            this.inFlightByRpcId.delete(rpcKey);
+          }
           // L3: Normalized transport error without leaking raw internal error strings or host paths
           this.writeJsonLine({
             jsonrpc: "2.0",
