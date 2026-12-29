@@ -118,6 +118,88 @@ function collectAncestorDeviceInodes(startPath: string): Set<string> {
 }
 
 /**
+ * N-2: Walks up from `targetPath` until the nearest existing ancestor directory is found
+ * and returns its `(path, BigIntStats)` so physical volume (`st_dev`) isolation checks
+ * still operate fail-closed even before `/data` or `/keys` have been created on disk.
+ */
+export function statNearestExistingAncestor(
+  targetPath: string
+): { path: string; stat: fs.BigIntStats } | null {
+  let cursor = resolveCanonicalPath(targetPath);
+  while (true) {
+    const st = statBigIntSafe(cursor);
+    if (st !== null) {
+      return { path: cursor, stat: st };
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return null;
+    }
+    cursor = parent;
+  }
+}
+
+export interface PhysicalVolumeIsolationCheck {
+  isolated: boolean;
+  sameDevice: boolean;
+  dataAncestor: string | null;
+  keyAncestor: string | null;
+  dataDev: bigint | null;
+  keyDev: bigint | null;
+}
+
+/**
+ * Inspects whether `dataDir` and `keyDir` reside on distinct physical volumes (`st_dev`),
+ * walking up to the nearest existing ancestor when either directory does not yet exist.
+ */
+export function checkPhysicalVolumeIsolation(
+  dataDir: string,
+  keyDir: string
+): PhysicalVolumeIsolationCheck {
+  const dataAnc = statNearestExistingAncestor(dataDir);
+  const keyAnc = statNearestExistingAncestor(keyDir);
+
+  if (dataAnc === null || keyAnc === null) {
+    return {
+      isolated: false,
+      sameDevice: true,
+      dataAncestor: dataAnc?.path ?? null,
+      keyAncestor: keyAnc?.path ?? null,
+      dataDev: dataAnc?.stat.dev ?? null,
+      keyDev: keyAnc?.stat.dev ?? null,
+    };
+  }
+
+  const sameDevice = dataAnc.stat.dev === keyAnc.stat.dev;
+  return {
+    isolated: !sameDevice,
+    sameDevice,
+    dataAncestor: dataAnc.path,
+    keyAncestor: keyAnc.path,
+    dataDev: dataAnc.stat.dev,
+    keyDev: keyAnc.stat.dev,
+  };
+}
+
+/**
+ * N-2: Enforces that `dataDir` and `keyDir` resolve to distinct mounted physical volumes
+ * (`st_dev`). When either directory does not yet exist on disk, walks up to the nearest
+ * existing parent directory so same-volume isolation checks are NEVER skipped.
+ */
+export function assertSeparatePhysicalVolumes(
+  dataDir: string,
+  keyDir: string
+): void {
+  const check = checkPhysicalVolumeIsolation(dataDir, keyDir);
+  if (!check.isolated || check.sameDevice) {
+    throw new SecurityConfigError(
+      "SAME_VOLUME_ISOLATION_VIOLATION",
+      `Online mode requires dataDir and keyDir to be mounted on separate volumes (distinct st_dev; resolved ancestors "${check.dataAncestor ?? dataDir}" and "${check.keyAncestor ?? keyDir}" share device ${String(check.dataDev)}).`
+    );
+  }
+}
+
+/**
  * Walks existing ancestors of both paths and verifies neither directory's
  * (st_dev, st_ino) appears in the other's ancestor chain.
  * Blocks case-variant collisions, bind mounts, and hard-linked directory aliases.
@@ -355,7 +437,10 @@ export function getDefaultStoragePaths(
   const baseDir = path.join(os.homedir(), ".sealdock");
   const rawDataDir =
     env.SEALDOCK_DATA_DIR?.trim() || path.join(baseDir, "data");
-  const rawKeyDir = env.SEALDOCK_KEY_DIR?.trim() || path.join(baseDir, "keys");
+  const rawKeyDir =
+    env.SEALDOCK_KEYS_DIR?.trim() ||
+    env.SEALDOCK_KEY_DIR?.trim() ||
+    path.join(baseDir, "keys");
 
   const { dataDir, keyDir } = assertKeyDataIsolation(rawDataDir, rawKeyDir);
 

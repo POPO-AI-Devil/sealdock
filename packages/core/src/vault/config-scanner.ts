@@ -161,10 +161,16 @@ export interface MigrateConfigOptions {
    */
   masterKey?: Buffer;
   /**
-   * Resolves a server slug to its canonical `mcp_servers.id` for minimal Vault
-   * scoping. Defaults to the slug itself.
+   * Resolves a server slug (+ optional Claude Code projectPath) to its canonical
+   * `mcp_servers.id` for minimal Vault scoping. Defaults to the slug itself.
    */
-  serverIdResolver?: (serverSlug: string) => string;
+  serverIdResolver?: (serverSlug: string, projectPath?: string) => string;
+  /**
+   * Resolves the effective proxy `--server <slug>` written into the rewritten client
+   * config and `migratedServers[].slug`, ensuring multi-project Claude Code entries
+   * with identical local slugs map 1:1 to unique `mcp_servers.slug` rows.
+   */
+  proxySlugResolver?: (serverSlug: string, projectPath?: string) => string;
   /**
    * Behavior when a target Vault secret name already exists:
    * - `"fail"` (default, fail-closed): refuse migration without modifying Vault or files.
@@ -1503,7 +1509,8 @@ function formatTomlKeySegment(segment: string): string {
 function rewriteCodexToml(
   originalToml: string,
   migratedSlugs: ReadonlySet<string>,
-  clientName: SupportedClientName
+  clientName: SupportedClientName,
+  proxySlugMap?: ReadonlyMap<string, string>
 ): string {
   const lines = originalToml.split(/\r?\n/);
   const keptLines: string[] = [];
@@ -1605,12 +1612,13 @@ function rewriteCodexToml(
   const rewrittenBlocks: string[] = [];
   for (const slug of migratedSlugs) {
     const headerKey = formatTomlKeySegment(slug);
+    const effectiveProxySlug = proxySlugMap?.get(slug) ?? slug;
     const args = [
       "-y",
       "sealdock",
       "proxy",
       "--server",
-      slug,
+      effectiveProxySlug,
       "--client",
       clientName,
     ];
@@ -1938,20 +1946,22 @@ function redactUrlWithPlaceholders(
         parsed.username
       ) {
         parsed.username = replacement;
-        literalReplacements.push({
-          encoded: encodeURIComponent(replacement),
-          raw: replacement,
-        });
+        // WHATWG URL encodes `{` / `}` in userinfo differently from encodeURIComponent (e.g. `$` stays raw),
+        // so capture BOTH parsed.username (exact serialized form) and encodeURIComponent(replacement).
+        literalReplacements.push(
+          { encoded: parsed.username, raw: replacement },
+          { encoded: encodeURIComponent(replacement), raw: replacement }
+        );
       } else if (
         match.location === "url_userinfo" &&
         match.key === "password" &&
         parsed.password
       ) {
         parsed.password = replacement;
-        literalReplacements.push({
-          encoded: encodeURIComponent(replacement),
-          raw: replacement,
-        });
+        literalReplacements.push(
+          { encoded: parsed.password, raw: replacement },
+          { encoded: encodeURIComponent(replacement), raw: replacement }
+        );
       } else if (match.location === "url_query") {
         parsed.searchParams.set(match.key, replacement);
         literalReplacements.push({
@@ -2249,6 +2259,7 @@ function normalizeVaultSecretName(
 function buildScrubbedUpstreamDefinition(
   server: ParsedServerBlock,
   serverId: string,
+  effectiveSlug: string,
   matches: readonly DetectedSecretMatch[],
   secretBindings: readonly MigratedSecretBinding[]
 ): MigratedUpstreamServerDefinition {
@@ -2301,7 +2312,7 @@ function buildScrubbedUpstreamDefinition(
   }
 
   return {
-    slug: server.slug,
+    slug: effectiveSlug,
     serverId,
     containerKey: server.containerKey,
     ...(server.projectPath ? { projectPath: server.projectPath } : {}),
@@ -2468,13 +2479,16 @@ export function migrateConfig(
     };
   }
 
-  const resolveServerId = options.serverIdResolver ?? ((slug: string) => slug);
+  const resolveServerId =
+    options.serverIdResolver ?? ((slug: string, _projectPath?: string) => slug);
+  const resolveProxySlug =
+    options.proxySlugResolver ?? ((slug: string, _projectPath?: string) => slug);
   const onConflict = options.onConflict ?? "fail";
   const allowScopeMerge = options.allowScopeMerge === true;
 
   // 0. Pre-flight conflict & scope check BEFORE creating backup or writing Vault/disk
   for (const srv of targetServers) {
-    const serverId = resolveServerId(srv.slug);
+    const serverId = resolveServerId(srv.slug, srv.projectPath);
     const matches = analyzed.matchesByServerKey.get(serverCompositeKey(srv)) ?? [];
     for (const match of matches) {
       const secretName = normalizeVaultSecretName(
@@ -2515,6 +2529,20 @@ export function migrateConfig(
     .update(originalBytes)
     .digest("hex");
 
+  // 0b. Pre-verify source file SHA-256 BEFORE writing backup or Vault secrets to prevent
+  // orphaned secrets if the source file changed concurrently during pre-flight analysis.
+  const preVaultCheck = readRegularFileBounded(resolvedPath);
+  const preVaultSha256 = crypto
+    .createHash("sha256")
+    .update(preVaultCheck.content)
+    .digest("hex");
+  if (preVaultSha256 !== originalSha256) {
+    throw new ConfigScannerError(
+      "SCANNER_CONCURRENT_MODIFICATION",
+      `Aborted migration for "${resolvedPath}": file changed concurrently before Vault write (close the client and retry).`
+    );
+  }
+
   // 1. Atomic 0600 backup BEFORE any Vault writes or target edits
   atomicWriteFile(backupPath, originalBytes, 0o600, true);
   const unsignedManifest: Omit<BackupManifest, "manifestHmac"> = {
@@ -2538,15 +2566,31 @@ export function migrateConfig(
   const migratedSecrets: MigratedSecretRecord[] = [];
   const migratedServers: MigratedUpstreamServerDefinition[] = [];
   const migratedRawValues: string[] = [];
+  const newlyCreatedSecretIds: string[] = [];
   const migratedSlugs = new Set<string>();
   const migratedServerKeys = new Set<string>();
+  const effectiveSlugByServerKey = new Map<string, string>();
+  const tomlProxySlugMap = new Map<string, string>();
+
+  const rollbackNewlyCreatedSecrets = (): void => {
+    for (const id of newlyCreatedSecretIds) {
+      try {
+        vaultService.deleteSecret(id);
+      } catch {
+        // Best-effort rollback of orphaned secrets
+      }
+    }
+  };
 
   for (const srv of targetServers) {
-    const serverId = resolveServerId(srv.slug);
+    const serverId = resolveServerId(srv.slug, srv.projectPath);
+    const effectiveProxySlug = resolveProxySlug(srv.slug, srv.projectPath);
     const key = serverCompositeKey(srv);
     const matches = analyzed.matchesByServerKey.get(key) ?? [];
     migratedSlugs.add(srv.slug);
     migratedServerKeys.add(key);
+    effectiveSlugByServerKey.set(key, effectiveProxySlug);
+    tomlProxySlugMap.set(srv.slug, effectiveProxySlug);
 
     const serverBindings: MigratedSecretBinding[] = [];
 
@@ -2568,6 +2612,7 @@ export function migrateConfig(
           scopedServerIds: [serverId],
           sourceHint: `${target.clientName}:${srv.slug}:${match.fieldName}`,
         });
+        newlyCreatedSecretIds.push(summary.id);
       } catch (err) {
         if (
           err instanceof VaultError &&
@@ -2629,7 +2674,13 @@ export function migrateConfig(
     }
 
     migratedServers.push(
-      buildScrubbedUpstreamDefinition(srv, serverId, matches, serverBindings)
+      buildScrubbedUpstreamDefinition(
+        srv,
+        serverId,
+        effectiveProxySlug,
+        matches,
+        serverBindings
+      )
     );
   }
 
@@ -2641,10 +2692,16 @@ export function migrateConfig(
     const rootClone = JSON.parse(originalText) as Record<string, unknown>;
 
     for (const srv of targetServers) {
-      if (!migratedServerKeys.has(serverCompositeKey(srv))) {
+      const srvKey = serverCompositeKey(srv);
+      if (!migratedServerKeys.has(srvKey)) {
         continue;
       }
-      const proxyBlock = buildSealdockProxyEntry(srv.slug, target.clientName);
+      const effectiveProxySlug =
+        effectiveSlugByServerKey.get(srvKey) ?? srv.slug;
+      const proxyBlock = buildSealdockProxyEntry(
+        effectiveProxySlug,
+        target.clientName
+      );
 
       if (srv.projectPath && isPlainRecord(rootClone.projects)) {
         const projObj = rootClone.projects[srv.projectPath];
@@ -2679,13 +2736,15 @@ export function migrateConfig(
     rewrittenText = rewriteCodexToml(
       originalText,
       migratedSlugs,
-      target.clientName
+      target.clientName,
+      tomlProxySlugMap
     );
   }
 
   // 4. Belt-and-suspenders leak check before atomic write
   for (const rawSecret of migratedRawValues) {
     if (rawSecret.length >= 6 && rewrittenText.includes(rawSecret)) {
+      rollbackNewlyCreatedSecrets();
       throw new ConfigScannerError(
         "SCANNER_MIGRATION_LEAK_DETECTED",
         `Aborted config rewrite for "${resolvedPath}": migrated plaintext secret still present in output.`
@@ -2700,6 +2759,7 @@ export function migrateConfig(
     .update(currentBeforeWrite.content)
     .digest("hex");
   if (currentSha256 !== originalSha256) {
+    rollbackNewlyCreatedSecrets();
     throw new ConfigScannerError(
       "SCANNER_CONCURRENT_MODIFICATION",
       `Aborted config rewrite for "${resolvedPath}": file changed concurrently since scan (close the client and retry).`
@@ -2911,6 +2971,7 @@ export class ConfigScanner {
       backupDir: overrides.backupDir ?? this.options.backupDir,
       masterKey: overrides.masterKey ?? this.options.masterKey,
       serverIdResolver: overrides.serverIdResolver,
+      proxySlugResolver: overrides.proxySlugResolver,
       onConflict: overrides.onConflict,
       allowScopeMerge: overrides.allowScopeMerge,
       dryRun: overrides.dryRun,

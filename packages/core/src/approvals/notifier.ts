@@ -123,6 +123,10 @@ export interface ApprovalNotifierOptions {
   timeoutMs?: number;
   /** Maximum response body bytes to read before aborting (defaults to 64 KiB). */
   maxResponseBytes?: number;
+  /** Optional resolver returning a live polling TelegramApprovalAdapter so sent cards share its cache. */
+  telegramAdapterResolver?: (
+    channelId: string
+  ) => TelegramApprovalAdapter | undefined;
 }
 
 function timingSafeEqualUtf8(a: string, b: string): boolean {
@@ -361,6 +365,9 @@ export class ApprovalNotifier {
   private readonly httpRequest: NotifierHttpRequestFn;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
+  private readonly telegramAdapterResolver?: (
+    channelId: string
+  ) => TelegramApprovalAdapter | undefined;
 
   constructor(options: ApprovalNotifierOptions) {
     this.hitlSubKey = options.hitlSubKey;
@@ -377,6 +384,7 @@ export class ApprovalNotifier {
       1024,
       options.maxResponseBytes ?? DEFAULT_NOTIFIER_MAX_RESPONSE_BYTES
     );
+    this.telegramAdapterResolver = options.telegramAdapterResolver;
   }
 
   /**
@@ -509,11 +517,13 @@ export class ApprovalNotifier {
       switch (channel.provider) {
         case "telegram": {
           const cfg = channel.config as TelegramChannelConfig;
-          const adapter = new TelegramApprovalAdapter({
-            config: cfg,
-            hitlSubKey: this.hitlSubKey,
-            httpRequest: this.httpRequest,
-          });
+          const adapter =
+            this.telegramAdapterResolver?.(channel.id) ??
+            new TelegramApprovalAdapter({
+              config: cfg,
+              hitlSubKey: this.hitlSubKey,
+              httpRequest: this.httpRequest,
+            });
           const sent = await adapter.sendApprovalCard(approval, cfg);
           return {
             channelId: channel.id,

@@ -5,6 +5,7 @@ import type { RuntimeMode } from "../types.js";
 import {
   SecurityConfigError,
   assertKeyDataIsolation,
+  assertSeparatePhysicalVolumes,
   ensureSecureKeyFilePermissions,
   getDefaultStoragePaths,
 } from "./config-isolation.js";
@@ -647,27 +648,10 @@ export function validateStartupSecurityConfig(
 
   const publicUrl = parseStrictPublicUrl(env.SEALDOCK_PUBLIC_URL);
 
-  // When both directories exist on disk, enforce separate volume mount (distinct st_dev)
-  // unless explicitly bypassed in single-disk test harnesses.
+  // N-2: Always enforce separate volume mount (distinct st_dev), walking up to
+  // nearest existing ancestor when dataDir or keyDir does not yet exist on disk.
   if (!options.allowSameDeviceForLocalTest) {
-    let dataStat: fs.BigIntStats | null = null;
-    let keyStat: fs.BigIntStats | null = null;
-    try {
-      dataStat = fs.statSync(dataDir, { bigint: true });
-    } catch {
-      dataStat = null;
-    }
-    try {
-      keyStat = fs.statSync(keyDir, { bigint: true });
-    } catch {
-      keyStat = null;
-    }
-    if (dataStat !== null && keyStat !== null && dataStat.dev === keyStat.dev) {
-      throw new SecurityConfigError(
-        "SAME_VOLUME_ISOLATION_VIOLATION",
-        "Online mode requires dataDir and keyDir to be mounted on separate volumes (distinct st_dev)."
-      );
-    }
+    assertSeparatePhysicalVolumes(dataDir, keyDir);
   }
 
   const authUsername = env.SEALDOCK_AUTH_USERNAME?.trim() ?? "";

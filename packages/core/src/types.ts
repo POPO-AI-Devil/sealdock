@@ -1,6 +1,25 @@
+import crypto from "node:crypto";
 import { z } from "zod";
 
 export const CORE_VERSION = "0.1.0";
+
+export const APPROVAL_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const BASE62_ALPHABET =
+  "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/**
+ * Generates a compact approval ID (`apr_` + 20 base62 chars = 24 chars),
+ * strictly matching `/^[A-Za-z0-9_-]{1,32}$/` so Telegram `callback_data`
+ * compact tokens are guaranteed to stay <= 64 bytes.
+ */
+export function generateApprovalId(): string {
+  const bytes = crypto.randomBytes(20);
+  let suffix = "";
+  for (let i = 0; i < 20; i++) {
+    suffix += BASE62_ALPHABET[bytes[i]! % BASE62_ALPHABET.length];
+  }
+  return `apr_${suffix}`;
+}
 
 // ---------------------------------------------------------------------------
 // Core Enumerations & Zod Schemas
@@ -226,11 +245,28 @@ export const ApprovalDecisionInputSchema = z.object({
 });
 export type ApprovalDecisionInput = z.infer<typeof ApprovalDecisionInputSchema>;
 
-export const PolicyArgGuardSchema = z.object({
-  sqlMode: z.enum(["read_only", "write_or_ddl"]).optional(),
-  pathDenyPatterns: z.array(z.string()).optional(),
-  argRegexDeny: z.array(z.string()).optional(),
-});
+export const PolicyArgGuardSchema = z
+  .object({
+    sqlMode: z.enum(["read_only", "write_or_ddl"]).optional(),
+    pathDenyPatterns: z.array(z.string()).optional(),
+    argRegexDeny: z
+      .array(
+        z.string().superRefine((pattern, ctx) => {
+          try {
+            new RegExp(pattern, "i");
+          } catch (err) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `Invalid argRegexDeny regular expression "${pattern}": ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            });
+          }
+        })
+      )
+      .optional(),
+  })
+  .strict();
 export type PolicyArgGuard = z.infer<typeof PolicyArgGuardSchema>;
 
 export interface ApprovalCardView {

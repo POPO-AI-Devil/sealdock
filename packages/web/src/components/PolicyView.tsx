@@ -35,7 +35,8 @@ interface PolicyViewProps {
   onResetBreaker: (scopeKey: string) => Promise<void>;
   onResolveSchemaDrift: (
     driftId: string,
-    action: "repin" | "keep_frozen"
+    action: "repin" | "keep_frozen",
+    expectedSha256?: string
   ) => Promise<void>;
 }
 
@@ -116,7 +117,11 @@ export function PolicyView({
     setDialogError(null);
     setDialogBusy(true);
     try {
-      await onResolveSchemaDrift(pendingRepinDrift.id, "repin");
+      await onResolveSchemaDrift(
+        pendingRepinDrift.id,
+        "repin",
+        pendingRepinDrift.currentSha256
+      );
       setPendingRepinDrift(null);
     } catch (err) {
       setDialogError(err instanceof Error ? err.message : "重新钉扎失败。");

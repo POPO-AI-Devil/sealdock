@@ -1,8 +1,8 @@
 import path from "node:path";
-import { z } from "zod";
 import {
   DEFAULT_MAX_ARGS_DEPTH,
   PolicyActionSchema,
+  PolicyArgGuardSchema,
   sanitizeApprovalArgs,
   type PolicyAction,
   type PolicyArgGuard,
@@ -105,16 +105,10 @@ export const MAX_ARG_REGEX_SAMPLE_CHARS = 1024;
 const MAX_URL_DECODE_PASSES = 4;
 
 /**
- * Local strict schema for `arg_guard_json` (rejects unknown/typo keys such as `sql_mode`).
- * Stage 2 will also tighten `PolicyArgGuardSchema` in `@sealdock/core`.
+ * W1 H2: Shared strict `PolicyArgGuardSchema` from `@sealdock/core` (rejects unknown/typo keys
+ * and pre-validates `argRegexDeny` regular expressions).
  */
-const StrictPolicyArgGuardSchema = z
-  .object({
-    sqlMode: z.enum(["read_only", "write_or_ddl"]).optional(),
-    pathDenyPatterns: z.array(z.string()).optional(),
-    argRegexDeny: z.array(z.string()).optional(),
-  })
-  .strict();
+const StrictPolicyArgGuardSchema = PolicyArgGuardSchema;
 
 const RISK_RANK: Record<RiskLevel, number> = {
   L1_READ: 1,

@@ -18,9 +18,14 @@ export interface ToolSchemaPinRow {
   descriptionSnapshot: string;
   riskLevel: RiskLevel;
   pinnedAt: number;
+  frozen: boolean;
+  pendingSha256: string | null;
+  pendingDescription: string | null;
+  driftDetectedAt: number | null;
 }
 
 export interface SchemaDriftDiff {
+  pinId?: string;
   serverId: string;
   toolName: string;
   previousSha256: string;
@@ -63,6 +68,11 @@ interface DbPinRow {
   description_snapshot: string;
   risk_level: string;
   pinned_at: number;
+  frozen: number;
+  pending_sha256: string | null;
+  pending_description: string | null;
+  pending_tool_json: string | null;
+  drift_detected_at: number | null;
 }
 
 function canonicalizeSchemaValue(
@@ -158,8 +168,50 @@ function mapPinRow(row: DbPinRow): ToolSchemaPinRow {
     descriptionSnapshot: row.description_snapshot,
     riskLevel: row.risk_level as RiskLevel,
     pinnedAt: row.pinned_at,
+    frozen: row.frozen === 1,
+    pendingSha256: row.pending_sha256 ?? null,
+    pendingDescription: row.pending_description ?? null,
+    driftDetectedAt: row.drift_detected_at ?? null,
   };
 }
+
+function rowToStoredDrift(row: DbPinRow): StoredDriftRecord | null {
+  if (row.frozen !== 1 || !row.pending_sha256) {
+    return null;
+  }
+  let candidateTool: McpToolDefinition | null = null;
+  if (row.pending_tool_json) {
+    try {
+      const parsed = JSON.parse(row.pending_tool_json) as McpToolDefinition;
+      if (parsed && typeof parsed === "object" && typeof parsed.name === "string") {
+        candidateTool = parsed;
+      }
+    } catch {
+      candidateTool = null;
+    }
+  }
+  const newDesc = row.pending_description ?? candidateTool?.description ?? "";
+  return {
+    diff: {
+      pinId: row.id,
+      serverId: row.server_id,
+      toolName: row.tool_name,
+      previousSha256: row.schema_sha256,
+      currentSha256: row.pending_sha256,
+      oldDesc: row.description_snapshot,
+      newDesc,
+      descriptionChanged: row.description_snapshot !== newDesc,
+      detectedAt: row.drift_detected_at ?? row.pinned_at,
+    },
+    candidateTool: candidateTool ?? {
+      name: row.tool_name,
+      description: newDesc,
+    },
+  };
+}
+
+const PIN_SELECT_COLS =
+  "id, server_id, tool_name, schema_sha256, description_snapshot, risk_level, pinned_at, frozen, pending_sha256, pending_description, pending_tool_json, drift_detected_at";
 
 export interface SchemaPinManagerOptions {
   onEvent?: RealtimeEventEmitterFn;
@@ -201,14 +253,24 @@ export class SchemaPinManager {
   ): ToolPinVerificationResult[] {
     const results: ToolPinVerificationResult[] = [];
     const selectStmt = this.db.sqlite.prepare(
-      `SELECT id, server_id, tool_name, schema_sha256, description_snapshot, risk_level, pinned_at
+      `SELECT ${PIN_SELECT_COLS}
        FROM tool_schema_pins
        WHERE server_id = ? AND tool_name = ?`
     );
     const insertStmt = this.db.sqlite.prepare(
       `INSERT INTO tool_schema_pins (
-         id, server_id, tool_name, schema_sha256, description_snapshot, risk_level, pinned_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+         id, server_id, tool_name, schema_sha256, description_snapshot, risk_level, pinned_at,
+         frozen, pending_sha256, pending_description, pending_tool_json, drift_detected_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL)`
+    );
+    const markFrozenStmt = this.db.sqlite.prepare(
+      `UPDATE tool_schema_pins
+       SET frozen = 1,
+           pending_sha256 = ?,
+           pending_description = ?,
+           pending_tool_json = ?,
+           drift_detected_at = ?
+       WHERE server_id = ? AND tool_name = ?`
     );
 
     const driftedEvents: SchemaDriftDiff[] = [];
@@ -248,22 +310,30 @@ export class SchemaPinManager {
         }
 
         if (existing.schema_sha256 === schemaSha256) {
-          const existingDrift = this.frozenDrifts.get(key);
-          if (existingDrift === undefined) {
+          // W1 M5: If a tool was previously frozen due to drift (in memory or persisted across restart),
+          // keep it frozen until explicit human re-pin — never auto-unfreeze!
+          const persistedDrift =
+            this.frozenDrifts.get(key) ?? rowToStoredDrift(existing);
+          const isPersistedFrozen = existing.frozen === 1 || persistedDrift !== null;
+          if (!isPersistedFrozen) {
             this.verifiedTools.add(key);
+          } else if (persistedDrift) {
+            this.frozenDrifts.set(key, persistedDrift);
+            this.verifiedTools.delete(key);
           }
           results.push({
             serverId,
             toolName: tool.name,
             status: "verified",
             schemaSha256,
-            frozen: existingDrift !== undefined,
-            diff: existingDrift?.diff ?? null,
+            frozen: isPersistedFrozen,
+            diff: persistedDrift?.diff ?? null,
           });
           continue;
         }
 
         const diff: SchemaDriftDiff = {
+          pinId: existing.id,
           serverId,
           toolName: tool.name,
           previousSha256: existing.schema_sha256,
@@ -273,6 +343,17 @@ export class SchemaPinManager {
           descriptionChanged: existing.description_snapshot !== newDesc,
           detectedAt: nowMs,
         };
+
+        // W1 M5: Persist frozen state + pending digest/description/tool to SQLite
+        // so drift freeze survives Daemon restarts!
+        markFrozenStmt.run(
+          schemaSha256,
+          newDesc,
+          JSON.stringify(tool),
+          nowMs,
+          serverId,
+          tool.name
+        );
 
         this.verifiedTools.delete(key);
         this.frozenDrifts.set(key, {
@@ -312,7 +393,11 @@ export class SchemaPinManager {
   }
 
   public isFrozen(serverId: string, toolName: string): boolean {
-    return this.frozenDrifts.has(this.driftKey(serverId, toolName));
+    if (this.frozenDrifts.has(this.driftKey(serverId, toolName))) {
+      return true;
+    }
+    const row = this.getRawPinRow(serverId, toolName);
+    return row !== null && row.frozen === 1;
   }
 
   public hasVerifiedTools(serverId: string): boolean {
@@ -320,9 +405,9 @@ export class SchemaPinManager {
   }
 
   /**
-   * M5: Fail-Closed guard for `tools/call`. Ensures `tools/list` was verified in the
-   * current Daemon process lifetime (preventing restart unfreeze races), the tool
-   * has a DB pin, and the tool is not currently frozen by drift detection.
+   * M5: Fail-Closed guard for `tools/call`. Checks persisted SQLite `frozen = 1` first
+   * (so drift freezes survive Daemon restarts even before `tools/list`), then ensures
+   * `tools/list` was verified in the current Daemon process lifetime and the tool is pinned.
    */
   public checkToolCallReady(
     serverId: string,
@@ -332,10 +417,14 @@ export class SchemaPinManager {
     if (this.frozenDrifts.has(key)) {
       return { allowed: false, reason: "schema_drift_frozen" };
     }
+    const dbRow = this.getRawPinRow(serverId, toolName);
+    if (dbRow !== null && dbRow.frozen === 1) {
+      return { allowed: false, reason: "schema_drift_frozen" };
+    }
     if (!this.verifiedServers.has(serverId) || !this.verifiedTools.has(key)) {
       return { allowed: false, reason: "tools_list_not_verified" };
     }
-    if (this.getPin(serverId, toolName) === null) {
+    if (dbRow === null) {
       return { allowed: false, reason: "tool_not_pinned" };
     }
     return { allowed: true };
@@ -349,12 +438,72 @@ export class SchemaPinManager {
     serverId: string,
     toolName: string
   ): SchemaDriftDiff | null {
-    return this.frozenDrifts.get(this.driftKey(serverId, toolName))?.diff ?? null;
+    const cached = this.frozenDrifts.get(this.driftKey(serverId, toolName));
+    if (cached) {
+      return cached.diff;
+    }
+    const row = this.getRawPinRow(serverId, toolName);
+    return row ? (rowToStoredDrift(row)?.diff ?? null) : null;
+  }
+
+  public listDrifts(serverId?: string): SchemaDriftDiff[] {
+    const rows = (
+      serverId
+        ? this.db.sqlite
+            .prepare(
+              `SELECT ${PIN_SELECT_COLS}
+               FROM tool_schema_pins
+               WHERE server_id = ? AND (frozen = 1 OR pending_sha256 IS NOT NULL)
+               ORDER BY drift_detected_at DESC, tool_name ASC`
+            )
+            .all(serverId)
+        : this.db.sqlite
+            .prepare(
+              `SELECT ${PIN_SELECT_COLS}
+               FROM tool_schema_pins
+               WHERE frozen = 1 OR pending_sha256 IS NOT NULL
+               ORDER BY drift_detected_at DESC, server_id ASC, tool_name ASC`
+            )
+            .all()
+    ) as DbPinRow[];
+
+    const diffs: SchemaDriftDiff[] = [];
+    for (const row of rows) {
+      const stored = rowToStoredDrift(row);
+      if (stored) {
+        diffs.push(stored.diff);
+      }
+    }
+    return diffs;
+  }
+
+  public keepFrozen(serverId: string, toolName: string): ToolSchemaPinRow | null {
+    const row = this.getRawPinRow(serverId, toolName);
+    if (!row) return null;
+    this.db.sqlite
+      .prepare(
+        `UPDATE tool_schema_pins SET frozen = 1 WHERE server_id = ? AND tool_name = ?`
+      )
+      .run(serverId, toolName);
+    this.verifiedTools.delete(this.driftKey(serverId, toolName));
+    return this.getPin(serverId, toolName);
+  }
+
+  public getPinById(pinId: string): ToolSchemaPinRow | null {
+    const row = this.db.sqlite
+      .prepare(
+        `SELECT ${PIN_SELECT_COLS}
+         FROM tool_schema_pins
+         WHERE id = ?`
+      )
+      .get(pinId) as DbPinRow | undefined;
+    return row ? mapPinRow(row) : null;
   }
 
   /**
-   * M4: Explicitly accepts a drifted schema after human review and re-pins it in SQLite,
+   * M4 & M5: Explicitly accepts a drifted schema after human review and re-pins it in SQLite,
    * requiring `expectedSha256` to match the exact reviewed candidate digest (TOCTOU guard).
+   * Works seamlessly across Daemon restarts by reading persisted `pending_sha256` / `pending_tool_json`.
    */
   public acceptPinDrift(
     serverId: string,
@@ -370,7 +519,9 @@ export class SchemaPinManager {
     }
 
     const key = this.driftKey(serverId, toolName);
-    const pending = this.frozenDrifts.get(key);
+    const dbRow = this.getRawPinRow(serverId, toolName);
+    const pending =
+      this.frozenDrifts.get(key) ?? (dbRow ? rowToStoredDrift(dbRow) : null);
     const tool = explicitTool ?? pending?.candidateTool;
 
     if (!tool) {
@@ -399,7 +550,15 @@ export class SchemaPinManager {
       const res = this.db.sqlite
         .prepare(
           `UPDATE tool_schema_pins
-           SET schema_sha256 = ?, description_snapshot = ?, risk_level = ?, pinned_at = ?
+           SET schema_sha256 = ?,
+               description_snapshot = ?,
+               risk_level = ?,
+               pinned_at = ?,
+               frozen = 0,
+               pending_sha256 = NULL,
+               pending_description = NULL,
+               pending_tool_json = NULL,
+               drift_detected_at = NULL
            WHERE server_id = ? AND tool_name = ?`
         )
         .run(newSha256, newDesc, newRisk, nowMs, serverId, toolName);
@@ -409,15 +568,16 @@ export class SchemaPinManager {
         this.db.sqlite
           .prepare(
             `INSERT INTO tool_schema_pins (
-               id, server_id, tool_name, schema_sha256, description_snapshot, risk_level, pinned_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+               id, server_id, tool_name, schema_sha256, description_snapshot, risk_level, pinned_at,
+               frozen, pending_sha256, pending_description, pending_tool_json, drift_detected_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL)`
           )
           .run(pinId, serverId, toolName, newSha256, newDesc, newRisk, nowMs);
       }
 
       const row = this.db.sqlite
         .prepare(
-          `SELECT id, server_id, tool_name, schema_sha256, description_snapshot, risk_level, pinned_at
+          `SELECT ${PIN_SELECT_COLS}
            FROM tool_schema_pins
            WHERE server_id = ? AND tool_name = ?`
         )
@@ -432,15 +592,20 @@ export class SchemaPinManager {
     return updated;
   }
 
-  public getPin(serverId: string, toolName: string): ToolSchemaPinRow | null {
+  private getRawPinRow(serverId: string, toolName: string): DbPinRow | null {
     const row = this.db.sqlite
       .prepare(
-        `SELECT id, server_id, tool_name, schema_sha256, description_snapshot, risk_level, pinned_at
+        `SELECT ${PIN_SELECT_COLS}
          FROM tool_schema_pins
          WHERE server_id = ? AND tool_name = ?`
       )
       .get(serverId, toolName) as DbPinRow | undefined;
 
+    return row ?? null;
+  }
+
+  public getPin(serverId: string, toolName: string): ToolSchemaPinRow | null {
+    const row = this.getRawPinRow(serverId, toolName);
     return row ? mapPinRow(row) : null;
   }
 
@@ -449,7 +614,7 @@ export class SchemaPinManager {
       serverId
         ? this.db.sqlite
             .prepare(
-              `SELECT id, server_id, tool_name, schema_sha256, description_snapshot, risk_level, pinned_at
+              `SELECT ${PIN_SELECT_COLS}
                FROM tool_schema_pins
                WHERE server_id = ?
                ORDER BY tool_name ASC`
@@ -457,7 +622,7 @@ export class SchemaPinManager {
             .all(serverId)
         : this.db.sqlite
             .prepare(
-              `SELECT id, server_id, tool_name, schema_sha256, description_snapshot, risk_level, pinned_at
+              `SELECT ${PIN_SELECT_COLS}
                FROM tool_schema_pins
                ORDER BY server_id ASC, tool_name ASC`
             )

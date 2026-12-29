@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import {
   APPROVAL_DECISIONS,
+  generateApprovalId,
   sanitizeApprovalArgs,
   type ApprovalDecision,
   type ApprovalStatus,
@@ -311,8 +312,9 @@ export class ApprovalCoordinator {
     );
     const expiresAt = nowMs + ttlMs;
 
-    // Compact ID <= 20 chars, strictly compatible with Telegram 64-byte compact HITL tokens
-    const approvalId = `apr_${crypto.randomBytes(12).toString("base64url")}`;
+    // W3 M3: Compact base62 approval ID (24 chars, strictly /^[A-Za-z0-9_-]{1,32}$/)
+    // guaranteeing Telegram callback_data stays <= 64 bytes.
+    const approvalId = generateApprovalId();
 
     let sanitized: SanitizedApprovalArgs;
     try {

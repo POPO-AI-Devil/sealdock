@@ -1,0 +1,41 @@
+services:
+  sealdock:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sealdock:0.1.0
+    container_name: sealdock
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:4318:4318"
+    env_file:
+      - .env
+    environment:
+      SEALDOCK_MODE: "online"
+      SEALDOCK_HOST: "0.0.0.0"
+      SEALDOCK_PORT: "4318"
+      SEALDOCK_DATA_DIR: "/data"
+      SEALDOCK_KEYS_DIR: "/keys"
+    volumes:
+      # Physically separate volumes are enforced by Sealdock online mode (distinct st_dev).
+      # NOTE (Linux Docker Engine): Default `local` named volumes share the host's
+      # `/var/lib/docker/volumes` partition (same st_dev). In production online mode,
+      # mount `/keys` from a separate block device/partition, tmpfs, or external secret volume.
+      - sealdock_data:/data
+      - sealdock_keys:/keys
+
+volumes:
+  sealdock_data:
+  sealdock_keys:
+    # Example using tmpfs or separate device so st_dev(/keys) != st_dev(/data):
+    # driver: local
+    # driver_opts:
+    #   type: ext4
+    #   device: /dev/disk/by-label/sealdock-keys
