@@ -4,6 +4,12 @@ export default defineConfig({
   resolve: {
     conditions: ["@sealdock/source"],
   },
+  ssr: {
+    resolve: {
+      conditions: ["@sealdock/source"],
+      externalConditions: ["@sealdock/source"],
+    },
+  },
   test: {
     environment: "node",
     include: ["packages/*/tests/**/*.test.ts"],
