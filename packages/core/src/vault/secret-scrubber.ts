@@ -9,7 +9,8 @@ export const MIN_VAULT_SCRUB_LENGTH = 8;
 export const MAX_SCRUB_DEPTH = 32;
 
 const SAFE_LABEL_CHAR_RE = /[^A-Za-z0-9._:-]/g;
-const STREAM_LAYER_B_MIN_HOLDBACK = 160;
+const STREAM_LAYER_B_MIN_HOLDBACK = 1024;
+const STREAM_DYNAMIC_HOLDBACK_CAP = 4096;
 const STREAM_MAX_UNCLOSED_PEM_BUFFER = 64 * 1024;
 
 export type ScrubberErrorCode = "SCRUBBER_DESTROYED";
@@ -505,15 +506,20 @@ function jsonEscapeAsciiOnly(jsonEscaped: string): string {
 }
 
 /**
- * Equal-length normalization of `%[0-9a-fA-F]{2}` sequences to uppercase hex
- * (`%2f` -> `%2F`) so mixed-case URL encodings match uppercase Layer A variants
- * without shifting UTF-16 character indices.
+ * Equal-length normalization applied symmetrically to BOTH indexed Layer A
+ * patterns and scanned text so UTF-16 character indices remain 1:1 identical:
+ * - `%[0-9a-fA-F]{2}` -> uppercase hex (`%2f` -> `%2F`)
+ * - `\u[0-9a-fA-F]{4}` -> lowercase hex (`\u00E4` -> `\u00e4`)
  */
-function normalizePercentHexUpper(text: string): string {
-  if (!text.includes("%")) {
-    return text;
+function normalizeLayerAText(text: string): string {
+  let out = text;
+  if (out.includes("%")) {
+    out = out.replace(/%[0-9a-fA-F]{2}/g, (match) => match.toUpperCase());
   }
-  return text.replace(/%[0-9a-fA-F]{2}/g, (match) => match.toUpperCase());
+  if (out.includes("\\u")) {
+    out = out.replace(/\\u[0-9a-fA-F]{4}/g, (match) => match.toLowerCase());
+  }
+  return out;
 }
 
 /**
@@ -720,11 +726,13 @@ function createEmptyAccumulator(): ScrubAccumulator {
   };
 }
 
-function findUnclosedPemStart(text: string): number {
+function findUnclosedPemStart(
+  text: string
+): { index: number; endMarker: string } | null {
   if (!text.includes("-----BEGIN ")) {
-    return -1;
+    return null;
   }
-  let earliest = -1;
+  let earliest: { index: number; endMarker: string } | null = null;
   for (const beginMarker of PEM_BEGIN_MARKERS) {
     const endMarker = PEM_END_MARKERS[beginMarker];
     const lastBegin = text.lastIndexOf(beginMarker);
@@ -733,8 +741,8 @@ function findUnclosedPemStart(text: string): number {
     }
     const endAfter = text.indexOf(endMarker, lastBegin + beginMarker.length);
     if (endAfter === -1) {
-      if (earliest === -1 || lastBegin < earliest) {
-        earliest = lastBegin;
+      if (earliest === null || lastBegin < earliest.index) {
+        earliest = { index: lastBegin, endMarker };
       }
     }
   }
@@ -812,7 +820,10 @@ export class SecretScrubber {
           ? entry.fingerprint.slice(0, 64)
           : computeSecretFingerprint(entry.value, this.fingerprintKey);
 
-      nextMatcher.addPattern(entry.value, {
+      const normalizedExact = normalizeLayerAText(entry.value);
+      const seenPatternsForEntry = new Set<string>([normalizedExact]);
+
+      nextMatcher.addPattern(normalizedExact, {
         label,
         replacement,
         source: "vault_exact",
@@ -822,7 +833,12 @@ export class SecretScrubber {
 
       const variants = generateEncodedVariants(entry.value);
       for (const variant of variants) {
-        nextMatcher.addPattern(variant, {
+        const normalizedVariant = normalizeLayerAText(variant);
+        if (seenPatternsForEntry.has(normalizedVariant)) {
+          continue;
+        }
+        seenPatternsForEntry.add(normalizedVariant);
+        nextMatcher.addPattern(normalizedVariant, {
           label,
           replacement,
           source: "vault_encoded",
@@ -928,9 +944,9 @@ export class SecretScrubber {
       return [];
     }
 
-    // Equal-length %xx -> %XX normalization catches mixed-case URL encodings
-    // without shifting character coordinates in `text`.
-    const normalizedForLayerA = normalizePercentHexUpper(text);
+    // Symmetric equal-length normalization (%xx -> %XX, \uXXXX -> \uxxxx)
+    // matches Layer A patterns without shifting UTF-16 character coordinates.
+    const normalizedForLayerA = normalizeLayerAText(text);
     const layerASpans = this.matcher.search(normalizedForLayerA);
     const layerBSpans = this.collectPatternSpans(text);
 
@@ -981,7 +997,7 @@ export class SecretScrubber {
     if (text.length < MIN_VAULT_SCRUB_LENGTH) {
       return null;
     }
-    const spans = this.matcher.search(normalizePercentHexUpper(text));
+    const spans = this.matcher.search(normalizeLayerAText(text));
     if (spans.length === 0) {
       return null;
     }
@@ -1176,70 +1192,155 @@ export class SecretScrubber {
 
   /**
    * Creates a stateful streaming scrubber (for SSE chunks / stderr ring buffers)
-   * that retains a rolling tail holdback of `max(maxPatternLen - 1, 160)` chars
-   * so secrets split across chunk boundaries are caught and redacted cleanly.
+   * that retains a rolling tail holdback of `max(maxPatternLen - 1, 1024)` chars
+   * (dynamically extended up to 4096 chars across contiguous tokens such as long
+   * JWTs or connection URIs) and enforces a strict 64 KiB cap on unclosed PEM
+   * streams via bounded-memory fail-closed suppression until the matching `END`.
    */
   public createStreamScrubber(): StreamScrubber {
     this.assertActive();
     let pending = "";
+    let suppressingPemEndMarker: string | null = null;
+
+    const processChunk = (
+      chunk: string,
+      acc: ScrubAccumulator
+    ): string => {
+      if (chunk.length === 0) {
+        return "";
+      }
+
+      // Bounded-memory fail-closed PEM suppression mode: drop body bytes until END
+      if (suppressingPemEndMarker !== null) {
+        const endMarker = suppressingPemEndMarker;
+        const combined = pending + chunk;
+        const endIdx = combined.indexOf(endMarker);
+        if (endIdx === -1) {
+          const keepTail = Math.max(0, endMarker.length - 1);
+          pending = keepTail > 0 ? combined.slice(-keepTail) : "";
+          return "";
+        }
+        suppressingPemEndMarker = null;
+        pending = "";
+        const afterEnd = combined.slice(endIdx + endMarker.length);
+        return processChunk(afterEnd, acc);
+      }
+
+      const combined = pending + chunk;
+      const holdback = Math.max(
+        Math.max(0, this.matcher.maxPatternLength - 1),
+        STREAM_LAYER_B_MIN_HOLDBACK
+      );
+
+      // Check for an unclosed PEM block first so 64 KiB cap is strictly enforced
+      const unclosedPem = findUnclosedPemStart(combined);
+      if (unclosedPem !== null) {
+        const unclosedLen = combined.length - unclosedPem.index;
+        if (unclosedLen >= STREAM_MAX_UNCLOSED_PEM_BUFFER) {
+          const beforePem = combined.slice(0, unclosedPem.index);
+          const scrubbedBefore = this.scrubStringInto(beforePem, acc);
+          const pemSample = combined.slice(unclosedPem.index);
+          recordFinding(acc, {
+            label: "PATTERN_PEM_PRIVATE_KEY",
+            source: "pattern",
+            fingerprint: computeSecretFingerprint(
+              pemSample,
+              this.fingerprintKey
+            ),
+          });
+          suppressingPemEndMarker = unclosedPem.endMarker;
+          const keepTail = Math.max(0, unclosedPem.endMarker.length - 1);
+          pending = keepTail > 0 ? combined.slice(-keepTail) : "";
+          return `${scrubbedBefore}[REDACTED:PATTERN_PEM_PRIVATE_KEY]`;
+        }
+      }
+
+      let safeCut = combined.length - holdback;
+      if (safeCut <= 0) {
+        pending = combined;
+        return "";
+      }
+
+      if (unclosedPem !== null) {
+        safeCut = Math.min(safeCut, unclosedPem.index);
+        if (safeCut <= 0) {
+          pending = combined;
+          return "";
+        }
+      }
+
+      // Dynamic token-boundary holdback (up to 4096 chars) so long JWTs / URIs
+      // spanning across chunks are never split mid-token
+      const minAllowedCut = Math.max(
+        0,
+        combined.length - Math.max(holdback, STREAM_DYNAMIC_HOLDBACK_CAP)
+      );
+      if (
+        safeCut > minAllowedCut &&
+        safeCut < combined.length &&
+        !/\s/.test(combined[safeCut - 1]!) &&
+        !/\s/.test(combined[safeCut]!)
+      ) {
+        let back = safeCut;
+        while (back > minAllowedCut && !/\s/.test(combined[back - 1]!)) {
+          back -= 1;
+        }
+        const prefixSlice = combined.slice(
+          Math.max(minAllowedCut, back - 8),
+          back
+        );
+        const bearerIdx = prefixSlice.search(/\bBearer[ \t]+$/);
+        if (bearerIdx !== -1) {
+          back = Math.max(
+            minAllowedCut,
+            back - (prefixSlice.length - bearerIdx)
+          );
+        }
+        safeCut = back;
+      }
+
+      if (safeCut <= 0) {
+        pending = combined;
+        return "";
+      }
+
+      const allGroups = this.findAllMergedSpans(combined);
+      for (const group of allGroups) {
+        if (group.start < safeCut && group.end > safeCut) {
+          safeCut = group.start;
+        }
+      }
+
+      if (safeCut <= 0) {
+        pending = combined;
+        return "";
+      }
+
+      const readyGroups = allGroups.filter((g) => g.end <= safeCut);
+      const emitted = this.applyMergedGroups(
+        combined.slice(0, safeCut),
+        readyGroups,
+        acc
+      );
+      pending = combined.slice(safeCut);
+      return emitted;
+    };
 
     return {
       push: (chunk: string): ScrubOutcome<string> => {
         this.assertActive();
         const acc = createEmptyAccumulator();
-        if (chunk.length === 0) {
-          return finalizeOutcome("", acc);
-        }
-
-        const combined = pending + chunk;
-        const holdback = Math.max(
-          Math.max(0, this.matcher.maxPatternLength - 1),
-          STREAM_LAYER_B_MIN_HOLDBACK
-        );
-
-        let safeCut = combined.length - holdback;
-        if (safeCut <= 0) {
-          pending = combined;
-          return finalizeOutcome("", acc);
-        }
-
-        // If an unclosed PEM block started in the buffer, hold it until END or cap
-        const unclosedPemIdx = findUnclosedPemStart(combined);
-        if (
-          unclosedPemIdx !== -1 &&
-          combined.length - unclosedPemIdx < STREAM_MAX_UNCLOSED_PEM_BUFFER
-        ) {
-          safeCut = Math.min(safeCut, unclosedPemIdx);
-          if (safeCut <= 0) {
-            pending = combined;
-            return finalizeOutcome("", acc);
-          }
-        }
-
-        const allGroups = this.findAllMergedSpans(combined);
-        for (const group of allGroups) {
-          if (group.start < safeCut && group.end > safeCut) {
-            safeCut = group.start;
-          }
-        }
-
-        if (safeCut <= 0) {
-          pending = combined;
-          return finalizeOutcome("", acc);
-        }
-
-        const readyGroups = allGroups.filter((g) => g.end <= safeCut);
-        const emitted = this.applyMergedGroups(
-          combined.slice(0, safeCut),
-          readyGroups,
-          acc
-        );
-        pending = combined.slice(safeCut);
+        const emitted = processChunk(chunk, acc);
         return finalizeOutcome(emitted, acc);
       },
 
       flush: (): ScrubOutcome<string> => {
         this.assertActive();
+        if (suppressingPemEndMarker !== null) {
+          suppressingPemEndMarker = null;
+          pending = "";
+          return finalizeOutcome("", createEmptyAccumulator());
+        }
         const remaining = pending;
         pending = "";
         return this.scrubText(remaining);

@@ -1196,6 +1196,78 @@ function isTomlValueComplete(rawVal: string): boolean {
   );
 }
 
+function stripTomlTrailingCommentAfterValue(rawVal: string): string {
+  let inDouble = false;
+  let inSingle = false;
+  let inTripleDouble = false;
+  let inTripleSingle = false;
+  let escaped = false;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+
+  for (let i = 0; i < rawVal.length; i++) {
+    const ch = rawVal[i]!;
+    if (inTripleDouble) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (rawVal.startsWith('"""', i)) {
+        inTripleDouble = false;
+        i += 2;
+      }
+      continue;
+    }
+    if (inTripleSingle) {
+      if (rawVal.startsWith("'''", i)) {
+        inTripleSingle = false;
+        i += 2;
+      }
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inDouble) {
+      escaped = true;
+      continue;
+    }
+    if (!inDouble && !inSingle && rawVal.startsWith('"""', i)) {
+      inTripleDouble = true;
+      i += 2;
+      continue;
+    }
+    if (!inDouble && !inSingle && rawVal.startsWith("'''", i)) {
+      inTripleSingle = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+    } else if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+    } else if (!inDouble && !inSingle) {
+      if (ch === "[") {
+        bracketDepth += 1;
+      } else if (ch === "]") {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+      } else if (ch === "{") {
+        braceDepth += 1;
+      } else if (ch === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === "#" && bracketDepth === 0 && braceDepth === 0) {
+        return rawVal.slice(0, i).trim();
+      }
+    }
+  }
+  return rawVal.trim();
+}
+
 function parseTomlHeaderLine(
   cleanedLine: string
 ): { isArrayTable: boolean; segments: string[] } | null {
@@ -1289,10 +1361,8 @@ function parseCodexTomlServers(tomlText: string): {
       continue;
     }
 
-    // Strip trailing comment on single-line values outside strings
-    if (!rawValPart.includes("\n")) {
-      rawValPart = stripTomlLineComment(rawValPart).trim();
-    }
+    // Strip trailing # comment outside quotes/brackets on both single-line and multiline values (N4)
+    rawValPart = stripTomlTrailingCommentAfterValue(rawValPart);
 
     const keySegments = parseTomlKeyPath(rawKeyPart);
     if (keySegments.length === 0) {
@@ -1669,6 +1739,14 @@ function parseJsonMcpServers(
   return { containerKey, servers };
 }
 
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function detectUrlSecrets(rawUrl: string): DetectedSecretMatch[] {
   const matches: DetectedSecretMatch[] = [];
   let parsed: URL | null = null;
@@ -1679,8 +1757,29 @@ function detectUrlSecrets(rawUrl: string): DetectedSecretMatch[] {
   }
 
   if (parsed) {
+    // N1: inspect URL username (e.g. https://ghp_xxx@github.com/org/repo)
+    if (parsed.username) {
+      const decodedUser = safeDecodeURIComponent(parsed.username);
+      const userPatternHit = PATTERN_SCRUBBER.scrubText(decodedUser).count > 0;
+      const userConfidence = userPatternHit
+        ? "high"
+        : !parsed.password
+          ? classifyConfigSecret("url.username", decodedUser)
+          : null;
+      if (userConfidence) {
+        matches.push({
+          fieldName: "url.username",
+          location: "url_userinfo",
+          key: "username",
+          rawValue: decodedUser,
+          previewMasked: maskSecretPreview(decodedUser),
+          confidence: userConfidence,
+        });
+      }
+    }
+
     if (parsed.password) {
-      const decodedPass = decodeURIComponent(parsed.password);
+      const decodedPass = safeDecodeURIComponent(parsed.password);
       const confidence =
         classifyConfigSecret("DATABASE_PASSWORD", decodedPass) ?? "high";
       matches.push({
@@ -1833,7 +1932,21 @@ function redactUrlWithPlaceholders(
       const replacement = placeholderForMatch
         ? placeholderForMatch(match)
         : `[REDACTED:${match.fieldName}]`;
-      if (match.location === "url_userinfo" && parsed.password) {
+      if (
+        match.location === "url_userinfo" &&
+        match.key === "username" &&
+        parsed.username
+      ) {
+        parsed.username = replacement;
+        literalReplacements.push({
+          encoded: encodeURIComponent(replacement),
+          raw: replacement,
+        });
+      } else if (
+        match.location === "url_userinfo" &&
+        match.key === "password" &&
+        parsed.password
+      ) {
         parsed.password = replacement;
         literalReplacements.push({
           encoded: encodeURIComponent(replacement),
@@ -1851,7 +1964,20 @@ function redactUrlWithPlaceholders(
     for (const item of literalReplacements) {
       out = out.replace(item.encoded, item.raw);
     }
-    return out;
+
+    // N1: unconditionally run PATTERN_SCRUBBER on final URL while preserving
+    // `${SEALDOCK_SECRET:...}` placeholders intact
+    const shieldedPlaceholders: Array<{ token: string; raw: string }> = [];
+    const shielded = out.replace(/\$\{SEALDOCK_SECRET:[^}]+\}/g, (ph) => {
+      const token = `[REDACTED:SD_PH_${shieldedPlaceholders.length}]`;
+      shieldedPlaceholders.push({ token, raw: ph });
+      return token;
+    });
+    let scrubbed = PATTERN_SCRUBBER.scrubText(shielded).value;
+    for (const item of shieldedPlaceholders) {
+      scrubbed = scrubbed.replace(item.token, item.raw);
+    }
+    return scrubbed;
   } catch {
     return "[REDACTED:url]";
   }
@@ -2396,7 +2522,8 @@ export function migrateConfig(
     clientName: target.clientName,
     originalPath: resolvedPath,
     originalSha256,
-    originalMode: (originalMode & 0o666) || 0o600,
+    // N5: mask off world-write bit (0o002) so 0666 source configs remain restorable
+    originalMode: (originalMode & 0o664) || 0o600,
     createdAt: Date.now(),
   };
   const manifest: BackupManifest = options.masterKey

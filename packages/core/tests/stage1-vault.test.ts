@@ -1369,4 +1369,181 @@ describe("4. ConfigScanner: H1 Zero-Plaintext Scan, H2 Conflict/Scope Guard, H3 
 
     vault.destroy();
   });
+
+  it("R1 + N1 + N2a + N2b + N3 + N4 + N5: closes all recheck edge cases without regression", () => {
+    const { root, masterKey, vault } = makeTestEnv();
+    const homeDir = path.join(root, "home-recheck");
+    const backupDir = path.join(root, "backups-recheck");
+    fs.mkdirSync(homeDir, { recursive: true });
+
+    // --- R1: Vault secret containing lowercase %xx (and uppercase \uXXXX echo) ---
+    const pctSecret = "my%2fsecret%ab99";
+    const uniSecret = "pässwörd-s3cr3t/val";
+    const scrubber = new SecretScrubber(
+      [
+        { name: "PCT_SECRET", value: pctSecret },
+        { name: "UNI_SECRET", value: uniSecret },
+      ],
+      { masterKey }
+    );
+
+    const r1Exact = scrubber.scrubText(`leaked=${pctSecret}`);
+    expect(r1Exact.count).toBe(1);
+    expect(r1Exact.value).toBe("leaked=[REDACTED:PCT_SECRET]");
+
+    const r1UpperEcho = scrubber.scrubText("leaked=my%2Fsecret%AB99");
+    expect(r1UpperEcho.count).toBe(1);
+    expect(r1UpperEcho.value).toBe("leaked=[REDACTED:PCT_SECRET]");
+
+    // Symmetric \uXXXX case-insensitivity (Go/Java uppercase \u00E4)
+    const r1UpperUnicode = scrubber.scrubText(
+      "go=p\\u00E4ssw\\u00F6rd-s3cr3t/val"
+    );
+    expect(r1UpperUnicode.count).toBe(1);
+    expect(r1UpperUnicode.value).toBe("go=[REDACTED:UNI_SECRET]");
+
+    // --- N2a: 260+ char JWT split across stream chunks ---
+    const longJwtPayload = Buffer.from(
+      JSON.stringify({
+        sub: "user_1234567890",
+        scope: "repo:write admin:org billing:read",
+        org: "sealdock-security-engineering-team",
+        iat: 1_700_000_000,
+      }),
+      "utf8"
+    ).toString("base64url");
+    const longJwt = [
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+      longJwtPayload,
+      "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5cSignatureExtra123456",
+    ].join(".");
+    expect(longJwt.length).toBeGreaterThan(260);
+
+    const jwtStream = scrubber.createStreamScrubber();
+    const jwtOut1 = jwtStream.push(`${"a".repeat(1200)} ${longJwt.slice(0, 210)}`);
+    const jwtOut2 = jwtStream.push(`${longJwt.slice(210)} trailing-safe-text`);
+    const jwtFlush = jwtStream.flush();
+    const jwtCombined = jwtOut1.value + jwtOut2.value + jwtFlush.value;
+    expect(jwtCombined).not.toContain(longJwt.slice(0, 30));
+    expect(jwtCombined).not.toContain(longJwt.slice(-30));
+    expect(jwtCombined).toContain("[REDACTED:PATTERN_JWT_TOKEN]");
+    expect(jwtCombined).toContain("trailing-safe-text");
+
+    // --- N2b: >64 KiB unclosed PEM stream enforces bounded-memory fail-closed suppression ---
+    const pemStream = scrubber.createStreamScrubber();
+    const pemChunk1 = `prefix_ok ${FAKE_PEM_BEGIN}\n${"B".repeat(70_000)}`;
+    const pemChunk2 = `${"C".repeat(70_000)}`;
+    const pemChunk3 = `${"D".repeat(1000)}\n${FAKE_PEM_END} after_pem_ok`;
+
+    const p1 = pemStream.push(pemChunk1);
+    // Immediately emits prefix + [REDACTED:PATTERN_PEM_PRIVATE_KEY] once 64 KiB cap is hit
+    expect(p1.count).toBe(1);
+    expect(p1.value).toBe("prefix_ok [REDACTED:PATTERN_PEM_PRIVATE_KEY]");
+
+    const p2 = pemStream.push(pemChunk2);
+    // Bounded suppression drops body bytes cleanly
+    expect(p2.value).toBe("");
+
+    const p3 = pemStream.push(pemChunk3);
+    const pFlush = pemStream.flush();
+    const afterPem = p3.value + pFlush.value;
+    expect(afterPem).toBe(" after_pem_ok");
+    expect(afterPem).not.toContain("BBBB");
+    expect(afterPem).not.toContain("CCCC");
+    expect(afterPem).not.toContain("DDDD");
+
+    scrubber.destroy();
+
+    // --- N1 + N3: URL username PAT + query secret & raw '%' password without URIError ---
+    const cursorPath = path.join(homeDir, ".cursor", "mcp.json");
+    fs.mkdirSync(path.dirname(cursorPath), { recursive: true });
+    const rawPctPass = "100%secretPass!";
+    fs.writeFileSync(
+      cursorPath,
+      JSON.stringify({
+        mcpServers: {
+          gh_url: {
+            url: `https://${FAKE_GH_PAT}@github.com/org/repo?api_key=${FAKE_STRIPE_SK}`,
+          },
+          pg_raw_pct: {
+            url: `postgres://admin:${rawPctPass}@db.internal:5432/prod`,
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    // --- N4: Codex TOML multiline array with trailing `# comment` after `]` ---
+    const codexPath = path.join(homeDir, ".codex", "config.toml");
+    fs.mkdirSync(path.dirname(codexPath), { recursive: true });
+    fs.writeFileSync(
+      codexPath,
+      [
+        "[mcp_servers.trailing_comment]",
+        'command = "npx"',
+        "args = [",
+        '  "--token",',
+        `  "${FAKE_GH_PAT_A}",`,
+        "] # trailing comment after array close",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const scanRes = scanConfigs({ homeDir, platform: "darwin" });
+    const scanJson = JSON.stringify(scanRes);
+
+    // N1: neither URL username PAT nor query secret leaks in scanConfigs()
+    expect(scanJson).not.toContain(FAKE_GH_PAT);
+    expect(scanJson).not.toContain(FAKE_STRIPE_SK);
+    // N3: raw '%' password did NOT cause URIError or skip the config
+    expect(scanJson).not.toContain(rawPctPass);
+    const cursorTarget = scanRes.targets.find(
+      (t) => t.clientName === "cursor"
+    )!;
+    expect(cursorTarget.servers).toHaveLength(2);
+    expect(cursorTarget.riskCount).toBe(3);
+
+    // N4: multiline TOML args with trailing `# comment` parsed cleanly and secret detected
+    const codexTarget = scanRes.targets.find((t) => t.clientName === "codex")!;
+    expect(codexTarget.riskCount).toBe(1);
+    expect(codexTarget.parseWarnings).toHaveLength(0);
+    expect(scanJson).not.toContain(FAKE_GH_PAT_A);
+
+    // --- N5: 0666 source config migrates & self-restores cleanly without mode rejection ---
+    const mode666Path = path.join(homeDir, "mode666.json");
+    const mode666Orig = JSON.stringify(
+      {
+        mcpServers: {
+          gh: {
+            command: "npx",
+            args: ["-y", "gh-mcp"],
+            env: { GITHUB_TOKEN: FAKE_GH_PAT_NINE },
+          },
+        },
+      },
+      null,
+      2
+    );
+    fs.writeFileSync(mode666Path, mode666Orig, "utf8");
+    if (process.platform !== "win32") {
+      fs.chmodSync(mode666Path, 0o666);
+    }
+
+    const mig666 = migrateConfig(
+      { clientName: "cursor", configPath: mode666Path },
+      vault,
+      { backupDir, masterKey }
+    );
+    const restored666 = restoreBackup(mig666.backupId!, {
+      backupDir,
+      masterKey,
+    });
+    expect(fs.readFileSync(mode666Path, "utf8")).toBe(mode666Orig);
+    expect(restored666.restoredPath).toBe(path.resolve(mode666Path));
+    if (process.platform !== "win32") {
+      expect(fs.statSync(mode666Path).mode & 0o002).toBe(0);
+    }
+
+    vault.destroy();
+  });
 });
