@@ -3,7 +3,7 @@ import {
   integer,
   sqliteTable,
   text,
-  uniqueIndex,
+  unique,
 } from "drizzle-orm/sqlite-core";
 
 // 1. Encrypted Credential Vault (physically isolated from master key directory)
@@ -37,6 +37,9 @@ export const mcpServers = sqliteTable("mcp_servers", {
 });
 
 // 3. Tool Schema Pins (TOFU Rug-Pull / Description Poisoning Defense)
+// N-4: Uses inline table UNIQUE constraint matching SQLite DDL (no redundant uniqueIndex).
+// W1 M5: Persists `frozen`, `pending_sha256`, `pending_description`, `pending_tool_json`,
+// and `drift_detected_at` so schema drift freezes survive Daemon restarts.
 export const toolSchemaPins = sqliteTable(
   "tool_schema_pins",
   {
@@ -49,9 +52,14 @@ export const toolSchemaPins = sqliteTable(
     descriptionSnapshot: text("description_snapshot").notNull(),
     riskLevel: text("risk_level").notNull(), // 'L1_READ' | 'L2_WRITE' | 'L3_DESTRUCTIVE' | 'L4_EXEC'
     pinnedAt: integer("pinned_at").notNull(),
+    frozen: integer("frozen").notNull().default(0),
+    pendingSha256: text("pending_sha256"),
+    pendingDescription: text("pending_description"),
+    pendingToolJson: text("pending_tool_json"),
+    driftDetectedAt: integer("drift_detected_at"),
   },
   (table) => [
-    uniqueIndex("uq_tool_schema_pins_server_tool").on(
+    unique("uq_tool_schema_pins_server_tool").on(
       table.serverId,
       table.toolName
     ),

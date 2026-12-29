@@ -119,6 +119,7 @@ export type AuditChainVerifyReason =
   | "ok"
   | "prev_hash_mismatch"
   | "event_hash_mismatch"
+  | "checkpoint_missing"
   | "checkpoint_hmac_invalid"
   | "checkpoint_table_wiped"
   | "checkpoint_tail_truncated"
@@ -767,6 +768,27 @@ export class AuditService {
     const anchorCheckpoint =
       expectedCheckpoint ??
       (this.checkpointPath ? readCheckpointFile(this.checkpointPath) : null);
+
+    // Fail-closed: if a checkpoint path is configured and events exist in the DB,
+    // a missing checkpoint file indicates deletion/tampering and MUST fail verification.
+    if (
+      expectedCheckpoint === undefined &&
+      this.checkpointPath !== undefined &&
+      anchorCheckpoint === null &&
+      totalEvents > 0
+    ) {
+      return {
+        valid: false,
+        totalEvents,
+        checkedEvents: 0,
+        brokenAtSeq: 1,
+        reason: "checkpoint_missing",
+        lastHash: AUDIT_GENESIS_PREV_HASH,
+        lastSeq: 0,
+        hashMode: "hmac-sha256",
+        checkpointVerified: false,
+      };
+    }
 
     if (anchorCheckpoint && !this.verifyCheckpointSignature(anchorCheckpoint)) {
       return {

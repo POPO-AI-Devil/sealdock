@@ -562,9 +562,9 @@ export class SealdockApiClient {
         }
       };
 
-      es.onmessage = (msg) => {
+      const handleRawMessage = (msg: MessageEvent) => {
         try {
-          const parsed = JSON.parse(msg.data) as RealtimeEventPayload;
+          const parsed = JSON.parse(String(msg.data)) as RealtimeEventPayload;
           if (parsed && typeof parsed.type === "string") {
             onEvent(parsed);
           }
@@ -572,6 +572,29 @@ export class SealdockApiClient {
           /* ignore malformed event */
         }
       };
+
+      es.onmessage = handleRawMessage;
+      if (typeof es.addEventListener === "function") {
+        for (const evName of [
+          "approval.created",
+          "approval.resolved",
+          "audit.recorded",
+          "leak_guard.triggered",
+          "circuit_breaker.tripped",
+          "circuit_breaker.reset",
+          "schema_pin.drift",
+          "server.status",
+          "approval_created",
+          "approval_decided",
+          "approval_expired",
+          "circuit_tripped",
+          "leak_detected",
+          "vault_updated",
+          "audit_appended",
+        ]) {
+          es.addEventListener(evName, handleRawMessage as EventListener);
+        }
+      }
 
       es.onerror = () => {
         es.close();

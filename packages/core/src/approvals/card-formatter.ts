@@ -164,20 +164,28 @@ function escapeFeishuInlineText(input: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/`/g, "ˋ")
+    .replace(/\*/g, "＊")
+    .replace(/_/g, "＿")
+    .replace(/~/g, "～")
     .replace(/\[/g, "［")
     .replace(/\]/g, "］")
     .replace(/\(/g, "（")
     .replace(/\)/g, "）");
 }
 
+const WECOM_MAX_MARKDOWN_BYTES = 4096;
+
 /**
  * Character-level fullwidth neutralization for WeCom group bot markdown,
  * which does NOT support multiline fenced code blocks. Ensures untrusted
  * arguments or metadata can never emit parseable markdown links (`](http`),
- * colored `<font>` tags, `<@all>` mentions, `<at>` tags, or inline formatting.
+ * bare auto-linked URLs (`https://`, `http://`, `www.`), colored `<font>` tags,
+ * `<@all>` mentions, `<at>` tags, or inline formatting.
  */
 function escapeWeComMarkdownUntrusted(input: string): string {
   return input
+    .replace(/\b(https?|ftp):\/\//gi, "$1［:］//")
+    .replace(/\bwww\./gi, "www［.］")
     .replace(/\[/g, "［")
     .replace(/\]/g, "］")
     .replace(/\(/g, "（")
@@ -188,6 +196,26 @@ function escapeWeComMarkdownUntrusted(input: string): string {
     .replace(/_/g, "＿")
     .replace(/~/g, "～")
     .replace(/`/g, "ˋ");
+}
+
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (Buffer.byteLength(input, "utf8") <= maxBytes) {
+    return input;
+  }
+  const suffix = "… [truncated]";
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  let out = "";
+  let used = 0;
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (used + chBytes > budget) {
+      break;
+    }
+    out += ch;
+    used += chBytes;
+  }
+  return `${out}${suffix}`;
 }
 
 function normalizeEpochMs(ts: number): number {
@@ -819,15 +847,22 @@ export function formatWeComApprovalCard(
   lines.push("");
   lines.push("**脱敏参数正文 (Untrusted Data Only):**");
   lines.push(escapeWeComMarkdownUntrusted(args.preview));
-  if (options.reviewUrl) {
-    lines.push("");
-    lines.push(`[打开确认页（仅预览）](${options.reviewUrl})`);
-  }
+
+  const footer = options.reviewUrl
+    ? `\n\n[打开确认页（仅预览）](${options.reviewUrl})`
+    : "";
+  const footerBytes = Buffer.byteLength(footer, "utf8");
+  const bodyBudget = Math.max(256, WECOM_MAX_MARKDOWN_BYTES - footerBytes);
+  const boundedBody = truncateUtf8Bytes(lines.join("\n"), bodyBudget);
+  const content = truncateUtf8Bytes(
+    `${boundedBody}${footer}`,
+    WECOM_MAX_MARKDOWN_BYTES
+  );
 
   return {
     msgtype: "markdown",
     markdown: {
-      content: lines.join("\n"),
+      content,
     },
   };
 }

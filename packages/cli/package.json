@@ -1,8 +1,12 @@
 {
   "name": "sealdock",
   "version": "0.1.0",
+  "description": "Local MCP Credential Vault, High-Risk Mobile HITL Approval Firewall & Dual-Layer Secret Leak Guard for AI Coding Agents",
   "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
@@ -10,6 +14,7 @@
   },
   "exports": {
     ".": {
+      "@sealdock/source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     }

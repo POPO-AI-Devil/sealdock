@@ -151,6 +151,20 @@ function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 2_000,
+  pollMs = 10
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Condition not satisfied within ${timeoutMs}ms`);
+    }
+    await waitMs(pollMs);
+  }
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   while (openDbs.length > 0) {
@@ -1070,7 +1084,9 @@ rl.on("line", (line) => {
       }
 
       // Stderr was captured independently, scrubbed, and never corrupted stdout JSON-RPC
-      await waitMs(40);
+      await waitForCondition(() =>
+        client.getStderrLogs().some((l) => l.includes("[REDACTED_STDERR]"))
+      );
       const stderrLogs = client.getStderrLogs();
       expect(stderrLogs.some((l) => l.includes("[REDACTED_STDERR]"))).toBe(true);
       expect(stderrLogs.some((l) => l.includes("SUPER_SECRET_TOKEN_XYZ"))).toBe(
@@ -1486,7 +1502,12 @@ describe("7. IPC Socket Security & StdioBridge End-to-End HITL Progress Forwardi
         })}\n`
       );
 
-      await waitMs(90);
+      await waitForCondition(
+        () =>
+          coordinator.listPendingApprovals().length === 1 &&
+          receivedLines.filter((m) => m.method === "notifications/progress")
+            .length >= 2
+      );
       const pendingA = coordinator.listPendingApprovals();
       expect(pendingA.length).toBe(1);
 
@@ -1496,7 +1517,7 @@ describe("7. IPC Socket Security & StdioBridge End-to-End HITL Progress Forwardi
       expect(progressMessages.length).toBeGreaterThanOrEqual(2);
 
       coordinator.decide(pendingA[0]!.id, "approve_once", "alice", "web");
-      await waitMs(40);
+      await waitForCondition(() => receivedLines.some((m) => m.id === 101));
 
       const finalA = receivedLines.find((m) => m.id === 101);
       expect(finalA).toBeDefined();
@@ -1514,7 +1535,7 @@ describe("7. IPC Socket Security & StdioBridge End-to-End HITL Progress Forwardi
           },
         })}\n`
       );
-      await waitMs(40);
+      await waitForCondition(() => coordinator.listPendingApprovals().length === 1);
       const pendingB = coordinator.listPendingApprovals();
       expect(pendingB.length).toBe(1);
       const approvalBId = pendingB[0]!.id;
@@ -1526,7 +1547,9 @@ describe("7. IPC Socket Security & StdioBridge End-to-End HITL Progress Forwardi
           params: { requestId: 102 },
         })}\n`
       );
-      await waitMs(50);
+      await waitForCondition(
+        () => coordinator.getApproval(approvalBId)?.status === "cancelled"
+      );
 
       expect(coordinator.getApproval(approvalBId)?.status).toBe("cancelled");
     } finally {
@@ -2160,7 +2183,9 @@ rl.on("line", (line) => {
         expect((resStr.result as Record<string, unknown>).method).toBe("m_str");
         expect((resNum.result as Record<string, unknown>).method).toBe("m_num");
       }
-      await waitMs(40);
+      await waitForCondition(() =>
+        utf8Client.getStderrLogs().join("").includes("中文日志✅")
+      );
       expect(utf8Client.getStderrLogs().join("")).toContain("中文日志✅");
     } finally {
       await utf8Client.close();
@@ -2178,7 +2203,11 @@ rl.on("line", (line) => {
     });
     try {
       await badScrubClient.start();
-      await waitMs(40);
+      await waitForCondition(() =>
+        badScrubClient
+          .getStderrLogs()
+          .some((l) => l.includes("stderr_scrub_error"))
+      );
       expect(
         badScrubClient
           .getStderrLogs()
@@ -2695,7 +2724,9 @@ rl.on("line", (line) => {
 
       // First request still completes normally when released
       releaseFirst?.();
-      await waitMs(40);
+      await waitForCondition(() =>
+        received.some((m) => m.id === 55 && "result" in m)
+      );
       const okRes = received.find((m) => m.id === 55 && "result" in m);
       expect(okRes).toBeDefined();
     } finally {

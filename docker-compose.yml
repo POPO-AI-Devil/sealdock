@@ -1,0 +1,33 @@
+services:
+  sealdock:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sealdock:0.1.0
+    container_name: sealdock
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:4318:4318"
+    env_file:
+      - .env
+    environment:
+      SEALDOCK_MODE: "online"
+      SEALDOCK_HOST: "0.0.0.0"
+      SEALDOCK_PORT: "4318"
+      SEALDOCK_DATA_DIR: "/data"
+      SEALDOCK_KEYS_DIR: "/keys"
+    volumes:
+      # Physically separate volumes are enforced by Sealdock online mode (distinct st_dev)
+      - sealdock_data:/data
+      - sealdock_keys:/keys
+
+volumes:
+  sealdock_data:
+  sealdock_keys:

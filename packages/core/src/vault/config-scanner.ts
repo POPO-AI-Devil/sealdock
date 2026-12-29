@@ -1938,20 +1938,22 @@ function redactUrlWithPlaceholders(
         parsed.username
       ) {
         parsed.username = replacement;
-        literalReplacements.push({
-          encoded: encodeURIComponent(replacement),
-          raw: replacement,
-        });
+        // WHATWG URL encodes `{` / `}` in userinfo differently from encodeURIComponent (e.g. `$` stays raw),
+        // so capture BOTH parsed.username (exact serialized form) and encodeURIComponent(replacement).
+        literalReplacements.push(
+          { encoded: parsed.username, raw: replacement },
+          { encoded: encodeURIComponent(replacement), raw: replacement }
+        );
       } else if (
         match.location === "url_userinfo" &&
         match.key === "password" &&
         parsed.password
       ) {
         parsed.password = replacement;
-        literalReplacements.push({
-          encoded: encodeURIComponent(replacement),
-          raw: replacement,
-        });
+        literalReplacements.push(
+          { encoded: parsed.password, raw: replacement },
+          { encoded: encodeURIComponent(replacement), raw: replacement }
+        );
       } else if (match.location === "url_query") {
         parsed.searchParams.set(match.key, replacement);
         literalReplacements.push({
@@ -2515,6 +2517,20 @@ export function migrateConfig(
     .update(originalBytes)
     .digest("hex");
 
+  // 0b. Pre-verify source file SHA-256 BEFORE writing backup or Vault secrets to prevent
+  // orphaned secrets if the source file changed concurrently during pre-flight analysis.
+  const preVaultCheck = readRegularFileBounded(resolvedPath);
+  const preVaultSha256 = crypto
+    .createHash("sha256")
+    .update(preVaultCheck.content)
+    .digest("hex");
+  if (preVaultSha256 !== originalSha256) {
+    throw new ConfigScannerError(
+      "SCANNER_CONCURRENT_MODIFICATION",
+      `Aborted migration for "${resolvedPath}": file changed concurrently before Vault write (close the client and retry).`
+    );
+  }
+
   // 1. Atomic 0600 backup BEFORE any Vault writes or target edits
   atomicWriteFile(backupPath, originalBytes, 0o600, true);
   const unsignedManifest: Omit<BackupManifest, "manifestHmac"> = {
@@ -2538,8 +2554,19 @@ export function migrateConfig(
   const migratedSecrets: MigratedSecretRecord[] = [];
   const migratedServers: MigratedUpstreamServerDefinition[] = [];
   const migratedRawValues: string[] = [];
+  const newlyCreatedSecretIds: string[] = [];
   const migratedSlugs = new Set<string>();
   const migratedServerKeys = new Set<string>();
+
+  const rollbackNewlyCreatedSecrets = (): void => {
+    for (const id of newlyCreatedSecretIds) {
+      try {
+        vaultService.deleteSecret(id);
+      } catch {
+        // Best-effort rollback of orphaned secrets
+      }
+    }
+  };
 
   for (const srv of targetServers) {
     const serverId = resolveServerId(srv.slug);
@@ -2568,6 +2595,7 @@ export function migrateConfig(
           scopedServerIds: [serverId],
           sourceHint: `${target.clientName}:${srv.slug}:${match.fieldName}`,
         });
+        newlyCreatedSecretIds.push(summary.id);
       } catch (err) {
         if (
           err instanceof VaultError &&
@@ -2686,6 +2714,7 @@ export function migrateConfig(
   // 4. Belt-and-suspenders leak check before atomic write
   for (const rawSecret of migratedRawValues) {
     if (rawSecret.length >= 6 && rewrittenText.includes(rawSecret)) {
+      rollbackNewlyCreatedSecrets();
       throw new ConfigScannerError(
         "SCANNER_MIGRATION_LEAK_DETECTED",
         `Aborted config rewrite for "${resolvedPath}": migrated plaintext secret still present in output.`
@@ -2700,6 +2729,7 @@ export function migrateConfig(
     .update(currentBeforeWrite.content)
     .digest("hex");
   if (currentSha256 !== originalSha256) {
+    rollbackNewlyCreatedSecrets();
     throw new ConfigScannerError(
       "SCANNER_CONCURRENT_MODIFICATION",
       `Aborted config rewrite for "${resolvedPath}": file changed concurrently since scan (close the client and retry).`

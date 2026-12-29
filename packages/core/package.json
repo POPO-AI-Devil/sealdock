@@ -25,6 +25,16 @@
       "@sealdock/source": "./src/types.ts",
       "types": "./dist/types.d.ts",
       "import": "./dist/types.js"
+    },
+    "./vault": {
+      "@sealdock/source": "./src/vault/index.ts",
+      "types": "./dist/vault/index.d.ts",
+      "import": "./dist/vault/index.js"
+    },
+    "./approvals": {
+      "@sealdock/source": "./src/approvals/index.ts",
+      "types": "./dist/approvals/index.d.ts",
+      "import": "./dist/approvals/index.js"
     }
   },
   "files": [

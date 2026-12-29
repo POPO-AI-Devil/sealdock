@@ -16,10 +16,13 @@ const PROTOTYPE_POLLUTION_KEYS = new Set([
 ]);
 
 // Unicode format (BiDi, zero-width, BOM, soft-hyphen, word-joiner), line/paragraph separators,
-// Mongolian vowel separator (U+180E), variation selectors (U+FE00-U+FE0F), and Tags (U+E0000-U+E007F)
+// combining grapheme joiner (U+034F), Hangul fillers (U+115F, U+1160, U+3164, U+FFA0),
+// Mongolian vowel separator (U+180E), Braille blank (U+2800), variation selectors
+// (U+FE00-U+FE0F, U+E0100-U+E01EF), and Unicode Tags (U+E0000-U+E007F).
+// Synchronized with packages/web/src/lib/sanitize.ts (W4 L6).
 const INVISIBLE_UNICODE_RE =
   // eslint-disable-next-line no-misleading-character-class
-  /[\p{Cf}\p{Zl}\p{Zp}\u{180E}\u{E0000}-\u{E007F}\u{FE00}-\u{FE0F}]/gu;
+  /[\p{Cf}\p{Zl}\p{Zp}\u{034F}\u{115F}\u{1160}\u{180E}\u{2800}\u{3164}\u{FFA0}\u{FE00}-\u{FE0F}\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
 // Control characters excluding \n and \t (when preserveNewlines=true)
 // eslint-disable-next-line no-control-regex
@@ -244,12 +247,16 @@ function sanitizeArgsTree(
         state.hasAnomalies = true;
       }
 
+      // N-1: Loop while the generated collision label already exists in `out` so a crafted
+      // key literally named `foo [⚠ KEY COLLISION #1]` cannot silently overwrite an earlier entry.
       let targetKey = cleanKey.text;
       if (Object.prototype.hasOwnProperty.call(out, targetKey)) {
-        collisionCounter += 1;
         state.hasAnomalies = true;
-        state.keyCollisions.push(targetKey);
-        targetKey = `${targetKey} [⚠ KEY COLLISION #${collisionCounter}]`;
+        state.keyCollisions.push(cleanKey.text);
+        do {
+          collisionCounter += 1;
+          targetKey = `${cleanKey.text} [⚠ KEY COLLISION #${collisionCounter}]`;
+        } while (Object.prototype.hasOwnProperty.call(out, targetKey));
       }
 
       Object.defineProperty(out, targetKey, {
