@@ -2,8 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { enforcePosixModeAndOwner } from "../security/index.js";
-import type { DiscoveredPlaintextSecret } from "../types.js";
+import { deriveSubKey, enforcePosixModeAndOwner } from "../security/index.js";
+import type { DiscoveredPlaintextSecret, McpTransport } from "../types.js";
 import { SecretScrubber } from "./secret-scrubber.js";
 import {
   VaultError,
@@ -13,10 +13,22 @@ import {
 
 export const MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB hard cap
 const BACKUP_ID_RE = /^bkp_[0-9]{10,16}_[a-f0-9]{16}$/;
+const BACKUP_MANIFEST_HMAC_DOMAIN = "sealdock:v1:backup-manifest:";
 const PROTOTYPE_POLLUTION_KEYS = new Set([
   "__proto__",
   "constructor",
   "prototype",
+]);
+const KNOWN_JSON_SERVER_KEYS = new Set([
+  "command",
+  "args",
+  "url",
+  "serverUrl",
+  "env",
+  "headers",
+  "http_headers",
+  "transport",
+  "type",
 ]);
 
 export const SUPPORTED_CLIENTS = [
@@ -31,14 +43,25 @@ export const SUPPORTED_CLIENTS = [
 
 export type SupportedClientName = (typeof SUPPORTED_CLIENTS)[number];
 
+export type SecretBindingLocation =
+  | "env"
+  | "header"
+  | "arg"
+  | "url_userinfo"
+  | "url_query";
+
 export type ConfigScannerErrorCode =
   | "SCANNER_SYMLINK_FORBIDDEN"
   | "SCANNER_FILE_TOO_LARGE"
   | "SCANNER_NOT_REGULAR_FILE"
   | "SCANNER_PARSE_ERROR"
+  | "SCANNER_SECRET_CONFLICT"
+  | "SCANNER_SCOPE_MERGE_DENIED"
+  | "SCANNER_CONCURRENT_MODIFICATION"
   | "SCANNER_INVALID_BACKUP_ID"
   | "SCANNER_BACKUP_NOT_FOUND"
   | "SCANNER_BACKUP_INTEGRITY_FAILED"
+  | "SCANNER_UNSAFE_RESTORE_TARGET"
   | "SCANNER_MIGRATION_LEAK_DETECTED"
   | "SCANNER_INVALID_TARGET";
 
@@ -65,17 +88,24 @@ export interface ScanConfigsOptions {
   extraProbes?: ReadonlyArray<ClientConfigProbe>;
 }
 
+/**
+ * Redacted read-only preview of a discovered MCP server entry.
+ * NEVER carries raw plaintext `args`, `url`, `env`, or `headers`.
+ */
 export interface ScannedServerEntry {
   slug: string;
   containerKey: string;
+  projectPath?: string;
   command?: string;
-  args?: string[];
-  url?: string;
+  argsPreview?: string[];
+  urlPreview?: string;
+  redactedPreview: Record<string, unknown>;
   findings: DiscoveredPlaintextSecret[];
 }
 
 export interface ProposedServerReplacement {
   slug: string;
+  projectPath?: string;
   beforeRedacted: Record<string, unknown>;
   after: {
     command: "npx";
@@ -90,6 +120,7 @@ export interface ScannedConfigTarget {
   servers: ScannedServerEntry[];
   findings: DiscoveredPlaintextSecret[];
   riskCount: number;
+  parseWarnings: string[];
   proposedReplacements: ProposedServerReplacement[];
   proposedDiffJson: string;
 }
@@ -124,11 +155,38 @@ export interface MigrateConfigTarget {
 export interface MigrateConfigOptions {
   backupDir: string;
   /**
+   * Optional 32-byte master key used to HMAC-sign the backup manifest so
+   * `restoreBackup()` can verify manifest authenticity (`originalPath`,
+   * `originalMode`, `originalSha256`).
+   */
+  masterKey?: Buffer;
+  /**
    * Resolves a server slug to its canonical `mcp_servers.id` for minimal Vault
    * scoping. Defaults to the slug itself.
    */
   serverIdResolver?: (serverSlug: string) => string;
+  /**
+   * Behavior when a target Vault secret name already exists:
+   * - `"fail"` (default, fail-closed): refuse migration without modifying Vault or files.
+   * - `"rotate"`: explicitly rotate existing secret's value (still refuses scope widening unless `allowScopeMerge: true`).
+   */
+  onConflict?: "fail" | "rotate";
+  /**
+   * Explicit opt-in to merge a new `serverId` into an existing secret's
+   * `scopedServerIds` when `onConflict: "rotate"` is set. Defaults to `false`.
+   */
+  allowScopeMerge?: boolean;
   dryRun?: boolean;
+}
+
+export interface MigratedSecretBinding {
+  location: SecretBindingLocation;
+  key: string;
+  argIndex?: number;
+  argPrefix?: string;
+  secretId: string;
+  secretName: string;
+  previewMasked: string;
 }
 
 export interface MigratedSecretRecord {
@@ -137,7 +195,30 @@ export interface MigratedSecretRecord {
   serverSlug: string;
   serverId: string;
   fieldName: string;
+  location: SecretBindingLocation;
+  key: string;
+  argIndex?: number;
   previewMasked: string;
+}
+
+/**
+ * Complete secret-free upstream MCP server definition returned by `migrateConfig()`
+ * so Stage 2 (`@sealdock/cli` / Daemon) can persist `mcp_servers` and
+ * `secret_bindings_json` losslessly without ever re-reading `.bak`.
+ */
+export interface MigratedUpstreamServerDefinition {
+  slug: string;
+  serverId: string;
+  containerKey: string;
+  projectPath?: string;
+  transport: McpTransport;
+  command?: string;
+  args?: string[];
+  url?: string;
+  plainEnv: Record<string, string>;
+  plainHeaders: Record<string, string>;
+  extraFields: Record<string, unknown>;
+  secretBindings: MigratedSecretBinding[];
 }
 
 export interface MigrateConfigResult {
@@ -147,12 +228,23 @@ export interface MigrateConfigResult {
   configPath: string;
   clientName: SupportedClientName;
   migratedSecrets: MigratedSecretRecord[];
+  migratedServers: MigratedUpstreamServerDefinition[];
   updatedServers: string[];
   proposedDiffJson: string;
 }
 
 export interface RestoreBackupOptions {
   backupDir: string;
+  /**
+   * When provided, verifies `manifest.manifestHmac` using `deriveSubKey(masterKey, "vault-v1")`.
+   * Required whenever the backup was created with a `masterKey`.
+   */
+  masterKey?: Buffer;
+  /**
+   * Optional pinned destination path; when provided, refuses restoration if
+   * `manifest.originalPath` does not match this exact canonical path.
+   */
+  expectedOriginalPath?: string;
 }
 
 export interface RestoreBackupResult {
@@ -160,6 +252,7 @@ export interface RestoreBackupResult {
   restoredPath: string;
   sha256: string;
   bytesRestored: number;
+  reverseBackupPath: string | null;
 }
 
 interface BackupManifest {
@@ -169,15 +262,30 @@ interface BackupManifest {
   originalSha256: string;
   originalMode: number;
   createdAt: number;
+  manifestHmac?: string;
 }
 
 interface DetectedSecretMatch {
   fieldName: string;
-  location: "env" | "headers" | "url" | "args";
+  location: SecretBindingLocation;
+  key: string;
   argIndex?: number;
+  argPrefix?: string;
   rawValue: string;
   previewMasked: string;
   confidence: "high" | "medium";
+}
+
+interface ParsedServerBlock {
+  slug: string;
+  containerKey: string;
+  projectPath?: string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  env: Record<string, string>;
+  headers: Record<string, string>;
+  extraFields: Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -198,12 +306,13 @@ const EXACT_SECRET_HEADER_NAMES = new Set([
 ]);
 
 const PLACEHOLDER_VALUE_RE =
-  /^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|<[^>]{1,64}>|\[REDACTED:[^\]]+\]|vault:\/\/.+|your[_-].+|replace[_-]?me|changeme|placeholder|example|dummy|none|null|undefined|true|false)$/i;
+  /^(?:\$\{?[A-Za-z_][A-Za-z0-9_:.-]*\}?|<[^>]{1,64}>|\[REDACTED:[^\]]+\]|vault:\/\/.+|your[_-].+|replace[_-]?me|changeme|placeholder|example|dummy|none|null|undefined|true|false)$/i;
 
 const NON_SECRET_PATH_RE =
   /^(?:\/[A-Za-z0-9._/@-]+|[A-Za-z]:\\[A-Za-z0-9._\\-]+|\.{1,2}\/[A-Za-z0-9._/-]+)$/;
 
-const PLAIN_URL_WITHOUT_CREDS_RE = /^https?:\/\/[^/\s:@]+(?::\d+)?(?:\/[^\s?]*)?$/i;
+const PLAIN_URL_WITHOUT_CREDS_RE =
+  /^https?:\/\/[^/\s:@]+(?::\d+)?(?:\/[^\s?]*)?$/i;
 
 const PATTERN_SCRUBBER = new SecretScrubber();
 
@@ -235,7 +344,6 @@ function isLikelyPlaceholder(value: string): boolean {
   if (PLACEHOLDER_VALUE_RE.test(trimmed)) {
     return true;
   }
-  // Ignore masked previews like ghp_••••1234
   if (trimmed.includes("••••") || trimmed.includes("****")) {
     return true;
   }
@@ -263,18 +371,15 @@ export function classifyConfigSecret(
     return null;
   }
 
-  // 1. High-confidence Layer B pattern hit (GitHub, OpenAI, Anthropic, AWS, Stripe, DB URI, JWT, PEM, etc.)
   const patternCheck = PATTERN_SCRUBBER.scrubText(trimmed);
   if (patternCheck.count > 0) {
     return "high";
   }
 
-  // 2. Field-name heuristic
   const fieldLooksSensitive = isSecretFieldName(fieldName);
   const entropy = calculateShannonEntropy(trimmed);
 
   if (fieldLooksSensitive) {
-    // Plain HTTP(S) URL without userinfo or query token in a non-DB field is usually an endpoint
     if (
       PLAIN_URL_WITHOUT_CREDS_RE.test(trimmed) &&
       !/database|db|conn|dsn/i.test(fieldName)
@@ -290,7 +395,6 @@ export function classifyConfigSecret(
     return null;
   }
 
-  // 3. Generic field name + high Shannon entropy opaque token
   if (
     trimmed.length >= 20 &&
     !/\s/.test(trimmed) &&
@@ -305,7 +409,7 @@ export function classifyConfigSecret(
 }
 
 // ---------------------------------------------------------------------------
-// Safe File I/O (Refuse Symlinks & > 2 MiB)
+// Safe File I/O (Refuse Symlinks, FIFOs via O_NONBLOCK, & > 2 MiB)
 // ---------------------------------------------------------------------------
 
 function readRegularFileBounded(
@@ -333,7 +437,12 @@ function readRegularFileBounded(
     );
   }
 
-  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  // O_NONBLOCK prevents hanging if target was swapped for a FIFO between lstat and open
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_NONBLOCK ?? 0);
+
   let fd: number;
   try {
     fd = fs.openSync(resolved, openFlags);
@@ -343,6 +452,12 @@ function readRegularFileBounded(
       throw new ConfigScannerError(
         "SCANNER_SYMLINK_FORBIDDEN",
         `Refusing to read symbolic link: "${resolved}".`
+      );
+    }
+    if (code === "ENXIO") {
+      throw new ConfigScannerError(
+        "SCANNER_NOT_REGULAR_FILE",
+        `Refusing to read non-regular file (FIFO/device): "${resolved}".`
       );
     }
     throw err;
@@ -383,7 +498,7 @@ function readRegularFileBounded(
 
     return {
       content: Buffer.concat(chunks, totalBytes),
-      mode: fstat.mode & 0o777,
+      mode: fstat.mode & 0o666,
     };
   } finally {
     fs.closeSync(fd);
@@ -418,6 +533,41 @@ function ensurePrivateBackupDir(backupDirInput: string): string {
   return fs.realpathSync.native(resolved);
 }
 
+function assertSafeRestoreParentDir(targetPath: string): void {
+  const parentDir = path.dirname(path.resolve(targetPath));
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(parentDir);
+  } catch {
+    throw new ConfigScannerError(
+      "SCANNER_UNSAFE_RESTORE_TARGET",
+      `Restore parent directory "${parentDir}" does not exist.`
+    );
+  }
+
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new ConfigScannerError(
+      "SCANNER_UNSAFE_RESTORE_TARGET",
+      `Restore parent directory "${parentDir}" must be a real directory (non-symlink).`
+    );
+  }
+
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new ConfigScannerError(
+        "SCANNER_UNSAFE_RESTORE_TARGET",
+        `Refusing to restore into directory "${parentDir}" owned by uid ${st.uid}.`
+      );
+    }
+    if ((st.mode & 0o002) !== 0) {
+      throw new ConfigScannerError(
+        "SCANNER_UNSAFE_RESTORE_TARGET",
+        `Refusing to restore into world-writable directory "${parentDir}".`
+      );
+    }
+  }
+}
+
 function atomicWriteFile(
   targetPath: string,
   data: Buffer | string,
@@ -449,7 +599,7 @@ function atomicWriteFile(
     fs.constants.O_EXCL |
     (fs.constants.O_NOFOLLOW ?? 0);
 
-  const effectiveMode = strictMode600 ? 0o600 : mode || 0o600;
+  const effectiveMode = strictMode600 ? 0o600 : (mode & 0o666) || 0o600;
   let renamed = false;
   try {
     const fd = fs.openSync(tmpPath, createFlags, effectiveMode);
@@ -470,7 +620,6 @@ function atomicWriteFile(
       fs.closeSync(fd);
     }
 
-    // Re-check target is not a symlink right before rename
     try {
       const preRename = fs.lstatSync(resolved);
       if (preRename.isSymbolicLink()) {
@@ -500,6 +649,69 @@ function atomicWriteFile(
       }
     }
   }
+}
+
+function computeManifestHmac(
+  manifest: Omit<BackupManifest, "manifestHmac">,
+  masterKey: Buffer
+): string {
+  const key = deriveSubKey(masterKey, "vault-v1");
+  try {
+    const canonical = JSON.stringify({
+      backupId: manifest.backupId,
+      clientName: manifest.clientName,
+      originalPath: manifest.originalPath,
+      originalSha256: manifest.originalSha256,
+      originalMode: manifest.originalMode,
+      createdAt: manifest.createdAt,
+    });
+    return crypto
+      .createHmac("sha256", key)
+      .update(BACKUP_MANIFEST_HMAC_DOMAIN, "utf8")
+      .update(canonical, "utf8")
+      .digest("hex");
+  } finally {
+    key.fill(0);
+  }
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Strips any echoed JSON source snippets from `JSON.parse` errors so raw token
+ * prefixes never leak into `skippedFiles[].detail` or error messages.
+ */
+function sanitizeJsonParseError(err: unknown): string {
+  if (!(err instanceof Error)) {
+    return "Invalid JSON syntax.";
+  }
+  const posMatch = /at position (\d+)/i.exec(err.message);
+  const lineColMatch = /\(line (\d+) column (\d+)\)/i.exec(err.message);
+  if (lineColMatch) {
+    return `Invalid JSON syntax at line ${lineColMatch[1]}, column ${lineColMatch[2]}.`;
+  }
+  if (posMatch) {
+    return `Invalid JSON syntax at position ${posMatch[1]}.`;
+  }
+  return "Invalid JSON syntax.";
+}
+
+function detectJsonIndent(rawText: string): string | number {
+  const lines = rawText.split(/\r?\n/);
+  for (const line of lines) {
+    const match = /^([ \t]+)"/.exec(line);
+    if (match?.[1]) {
+      return match[1];
+    }
+  }
+  return 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -610,7 +822,6 @@ export function getDefaultClientConfigProbes(
     }
   }
 
-  // Deduplicate by resolved path
   const seen = new Set<string>();
   return probes.filter((probe) => {
     const key = path.resolve(probe.configPath);
@@ -623,20 +834,11 @@ export function getDefaultClientConfigProbes(
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Focused Codex TOML Parser & Safe Rewriter
+// Hardened Zero-Dependency Codex TOML Parser & Lossless Section Rewriter
+// (Supports multiline arrays, multiline strings, dotted keys, [[arrays]], & warnings)
 // ---------------------------------------------------------------------------
 
-interface ParsedServerBlock {
-  slug: string;
-  containerKey: string;
-  command?: string;
-  args?: string[];
-  url?: string;
-  env: Record<string, string>;
-  headers: Record<string, string>;
-}
-
-function stripTomlComment(line: string): string {
+function stripTomlLineComment(line: string): string {
   let inDouble = false;
   let inSingle = false;
   let escaped = false;
@@ -663,6 +865,23 @@ function stripTomlComment(line: string): string {
 
 function unquoteTomlString(raw: string): string | null {
   const trimmed = raw.trim();
+  if (trimmed.length >= 6 && trimmed.startsWith('"""') && trimmed.endsWith('"""')) {
+    let body = trimmed.slice(3, -3);
+    if (body.startsWith("\r\n")) body = body.slice(2);
+    else if (body.startsWith("\n")) body = body.slice(1);
+    return body
+      .replace(/\\n/g, "\n")
+      .replace(/\\r/g, "\r")
+      .replace(/\\t/g, "\t")
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, "\\");
+  }
+  if (trimmed.length >= 6 && trimmed.startsWith("'''") && trimmed.endsWith("'''")) {
+    let body = trimmed.slice(3, -3);
+    if (body.startsWith("\r\n")) body = body.slice(2);
+    else if (body.startsWith("\n")) body = body.slice(1);
+    return body;
+  }
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
     try {
       const parsed: unknown = JSON.parse(trimmed);
@@ -677,15 +896,15 @@ function unquoteTomlString(raw: string): string | null {
   return null;
 }
 
-function parseTomlHeaderSegments(header: string): string[] {
+function parseTomlKeyPath(raw: string): string[] {
   const segments: string[] = [];
   let current = "";
   let inDouble = false;
   let inSingle = false;
   let escaped = false;
 
-  for (let i = 0; i < header.length; i++) {
-    const ch = header[i]!;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
     if (escaped) {
       current += ch;
       escaped = false;
@@ -716,16 +935,73 @@ function parseTomlHeaderSegments(header: string): string[] {
   return segments;
 }
 
+function findTopLevelEquals(stmt: string): number {
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  for (let i = 0; i < stmt.length; i++) {
+    const ch = stmt[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inDouble) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+    } else if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+    } else if (ch === "=" && !inDouble && !inSingle) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 function splitTopLevelCommas(body: string): string[] {
   const parts: string[] = [];
   let current = "";
   let inDouble = false;
   let inSingle = false;
+  let inTripleDouble = false;
+  let inTripleSingle = false;
   let escaped = false;
   let depth = 0;
 
   for (let i = 0; i < body.length; i++) {
     const ch = body[i]!;
+    if (inTripleDouble) {
+      if (escaped) {
+        current += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        current += ch;
+        continue;
+      }
+      if (body.startsWith('"""', i)) {
+        inTripleDouble = false;
+        current += '"""';
+        i += 2;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (inTripleSingle) {
+      if (body.startsWith("'''", i)) {
+        inTripleSingle = false;
+        current += "'''";
+        i += 2;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
     if (escaped) {
       current += ch;
       escaped = false;
@@ -736,6 +1012,18 @@ function splitTopLevelCommas(body: string): string[] {
       current += ch;
       continue;
     }
+    if (!inDouble && !inSingle && body.startsWith('"""', i)) {
+      inTripleDouble = true;
+      current += '"""';
+      i += 2;
+      continue;
+    }
+    if (!inDouble && !inSingle && body.startsWith("'''", i)) {
+      inTripleSingle = true;
+      current += "'''";
+      i += 2;
+      continue;
+    }
     if (ch === '"' && !inSingle) {
       inDouble = !inDouble;
       current += ch;
@@ -743,6 +1031,13 @@ function splitTopLevelCommas(body: string): string[] {
       inSingle = !inSingle;
       current += ch;
     } else if (!inDouble && !inSingle) {
+      if (ch === "#") {
+        // Skip inline comment inside multiline array until newline
+        const nl = body.indexOf("\n", i);
+        if (nl === -1) break;
+        i = nl;
+        continue;
+      }
       if (ch === "[" || ch === "{") {
         depth += 1;
         current += ch;
@@ -776,9 +1071,10 @@ function parseTomlStringArray(raw: string): string[] | null {
   const result: string[] = [];
   for (const item of items) {
     const val = unquoteTomlString(item);
-    if (val !== null) {
-      result.push(val);
+    if (val === null) {
+      return null;
     }
+    result.push(val);
   }
   return result;
 }
@@ -793,8 +1089,8 @@ function parseTomlInlineTable(raw: string): Record<string, string> | null {
   if (!inner) return out;
 
   for (const entry of splitTopLevelCommas(inner)) {
-    const eqIdx = entry.indexOf("=");
-    if (eqIdx === -1) continue;
+    const eqIdx = findTopLevelEquals(entry);
+    if (eqIdx === -1) return null;
     const rawKey = entry.slice(0, eqIdx).trim();
     const rawVal = entry.slice(eqIdx + 1).trim();
     const key = unquoteTomlString(rawKey) ?? rawKey;
@@ -811,8 +1107,119 @@ function parseTomlInlineTable(raw: string): Record<string, string> | null {
   return out;
 }
 
-function parseCodexTomlServers(tomlText: string): ParsedServerBlock[] {
+function parseTomlScalarExtra(raw: string): unknown {
+  const trimmed = raw.trim();
+  const str = unquoteTomlString(trimmed);
+  if (str !== null) return str;
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  return undefined;
+}
+
+function isTomlValueComplete(rawVal: string): boolean {
+  let inDouble = false;
+  let inSingle = false;
+  let inTripleDouble = false;
+  let inTripleSingle = false;
+  let escaped = false;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+
+  for (let i = 0; i < rawVal.length; i++) {
+    const ch = rawVal[i]!;
+    if (inTripleDouble) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (rawVal.startsWith('"""', i)) {
+        inTripleDouble = false;
+        i += 2;
+      }
+      continue;
+    }
+    if (inTripleSingle) {
+      if (rawVal.startsWith("'''", i)) {
+        inTripleSingle = false;
+        i += 2;
+      }
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inDouble) {
+      escaped = true;
+      continue;
+    }
+    if (!inDouble && !inSingle && rawVal.startsWith('"""', i)) {
+      inTripleDouble = true;
+      i += 2;
+      continue;
+    }
+    if (!inDouble && !inSingle && rawVal.startsWith("'''", i)) {
+      inTripleSingle = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+    } else if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+    } else if (!inDouble && !inSingle) {
+      if (ch === "#") {
+        const nl = rawVal.indexOf("\n", i);
+        if (nl === -1) break;
+        i = nl;
+        continue;
+      }
+      if (ch === "[") bracketDepth += 1;
+      else if (ch === "]") bracketDepth -= 1;
+      else if (ch === "{") braceDepth += 1;
+      else if (ch === "}") braceDepth -= 1;
+    }
+  }
+
+  return (
+    !inDouble &&
+    !inSingle &&
+    !inTripleDouble &&
+    !inTripleSingle &&
+    bracketDepth === 0 &&
+    braceDepth === 0
+  );
+}
+
+function parseTomlHeaderLine(
+  cleanedLine: string
+): { isArrayTable: boolean; segments: string[] } | null {
+  if (cleanedLine.startsWith("[[") && cleanedLine.endsWith("]]")) {
+    return {
+      isArrayTable: true,
+      segments: parseTomlKeyPath(cleanedLine.slice(2, -2).trim()),
+    };
+  }
+  if (cleanedLine.startsWith("[") && cleanedLine.endsWith("]")) {
+    return {
+      isArrayTable: false,
+      segments: parseTomlKeyPath(cleanedLine.slice(1, -1).trim()),
+    };
+  }
+  return null;
+}
+
+function parseCodexTomlServers(tomlText: string): {
+  servers: ParsedServerBlock[];
+  parseWarnings: string[];
+} {
   const servers = new Map<string, ParsedServerBlock>();
+  const parseWarnings: string[] = [];
 
   const getOrCreate = (slug: string): ParsedServerBlock => {
     let existing = servers.get(slug);
@@ -822,6 +1229,7 @@ function parseCodexTomlServers(tomlText: string): ParsedServerBlock[] {
         containerKey: "mcp_servers",
         env: Object.create(null) as Record<string, string>,
         headers: Object.create(null) as Record<string, string>,
+        extraFields: Object.create(null) as Record<string, unknown>,
       };
       servers.set(slug, existing);
     }
@@ -831,66 +1239,86 @@ function parseCodexTomlServers(tomlText: string): ParsedServerBlock[] {
   let currentSection: string[] = [];
   const lines = tomlText.split(/\r?\n/);
 
-  for (const rawLine of lines) {
-    const cleaned = stripTomlComment(rawLine).trim();
+  let lineIdx = 0;
+  while (lineIdx < lines.length) {
+    const startLineNum = lineIdx + 1;
+    const rawLine = lines[lineIdx]!;
+    lineIdx += 1;
+
+    const cleaned = stripTomlLineComment(rawLine).trim();
     if (!cleaned) continue;
 
-    if (cleaned.startsWith("[") && cleaned.endsWith("]") && !cleaned.startsWith("[[")) {
-      const headerBody = cleaned.slice(1, -1).trim();
-      currentSection = parseTomlHeaderSegments(headerBody);
-      if (currentSection[0] === "mcp_servers" && currentSection[1]) {
+    const header = parseTomlHeaderLine(cleaned);
+    if (header) {
+      currentSection = header.segments;
+      if (
+        !header.isArrayTable &&
+        currentSection[0] === "mcp_servers" &&
+        currentSection[1]
+      ) {
         getOrCreate(currentSection[1]);
       }
       continue;
     }
 
-    if (currentSection[0] !== "mcp_servers" || !currentSection[1]) {
+    if (currentSection[0] !== "mcp_servers") {
       continue;
     }
 
-    const eqIdx = cleaned.indexOf("=");
-    if (eqIdx === -1) continue;
+    const eqIdx = findTopLevelEquals(rawLine);
+    if (eqIdx === -1) {
+      parseWarnings.push(
+        `Unparsed TOML statement in [${currentSection.join(".")}] at line ${startLineNum}.`
+      );
+      continue;
+    }
 
-    const rawKey = cleaned.slice(0, eqIdx).trim();
-    const rawVal = cleaned.slice(eqIdx + 1).trim();
-    const key = unquoteTomlString(rawKey) ?? rawKey;
-    if (!key || PROTOTYPE_POLLUTION_KEYS.has(key)) continue;
+    const rawKeyPart = rawLine.slice(0, eqIdx).trim();
+    let rawValPart = rawLine.slice(eqIdx + 1).trim();
 
-    const server = getOrCreate(currentSection[1]);
-    const subSection = currentSection[2];
+    // Accumulate multiline arrays, inline tables, and triple-quoted strings
+    while (!isTomlValueComplete(rawValPart) && lineIdx < lines.length) {
+      rawValPart += `\n${lines[lineIdx]!}`;
+      lineIdx += 1;
+    }
 
-    if (subSection === "env") {
-      const strVal = unquoteTomlString(rawVal);
-      if (strVal !== null) {
-        Object.defineProperty(server.env, key, {
-          value: strVal,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      }
-    } else if (subSection === "http_headers" || subSection === "headers") {
-      const strVal = unquoteTomlString(rawVal);
-      if (strVal !== null) {
-        Object.defineProperty(server.headers, key, {
-          value: strVal,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      }
-    } else if (subSection === undefined) {
-      if (key === "command") {
-        const strVal = unquoteTomlString(rawVal);
-        if (strVal !== null) server.command = strVal;
-      } else if (key === "url") {
-        const strVal = unquoteTomlString(rawVal);
-        if (strVal !== null) server.url = strVal;
-      } else if (key === "args") {
-        const arr = parseTomlStringArray(rawVal);
-        if (arr !== null) server.args = arr;
-      } else if (key === "env") {
-        const tbl = parseTomlInlineTable(rawVal);
+    if (!isTomlValueComplete(rawValPart)) {
+      parseWarnings.push(
+        `Unterminated TOML value in [${currentSection.join(".")}] starting at line ${startLineNum}.`
+      );
+      continue;
+    }
+
+    // Strip trailing comment on single-line values outside strings
+    if (!rawValPart.includes("\n")) {
+      rawValPart = stripTomlLineComment(rawValPart).trim();
+    }
+
+    const keySegments = parseTomlKeyPath(rawKeyPart);
+    if (keySegments.length === 0) {
+      parseWarnings.push(
+        `Empty TOML key in [${currentSection.join(".")}] at line ${startLineNum}.`
+      );
+      continue;
+    }
+
+    const fullPath = [...currentSection, ...keySegments];
+    // fullPath = ["mcp_servers", slug, ...fieldPath]
+    const slug = fullPath[1];
+    const fieldPath = fullPath.slice(2);
+    if (!slug || fieldPath.length === 0 || PROTOTYPE_POLLUTION_KEYS.has(slug)) {
+      continue;
+    }
+
+    const server = getOrCreate(slug);
+    const primaryField = fieldPath[0]!;
+    if (PROTOTYPE_POLLUTION_KEYS.has(primaryField)) {
+      continue;
+    }
+
+    if (primaryField === "env") {
+      if (fieldPath.length === 1) {
+        const tbl = parseTomlInlineTable(rawValPart);
         if (tbl !== null) {
           for (const [k, v] of Object.entries(tbl)) {
             Object.defineProperty(server.env, k, {
@@ -900,9 +1328,33 @@ function parseCodexTomlServers(tomlText: string): ParsedServerBlock[] {
               configurable: true,
             });
           }
+        } else {
+          parseWarnings.push(
+            `Unparsed TOML env inline table for mcp_servers.${slug} at line ${startLineNum}.`
+          );
         }
-      } else if (key === "http_headers" || key === "headers") {
-        const tbl = parseTomlInlineTable(rawVal);
+      } else {
+        const envKey = fieldPath.slice(1).join(".");
+        const strVal = unquoteTomlString(rawValPart);
+        if (strVal !== null && !PROTOTYPE_POLLUTION_KEYS.has(envKey)) {
+          Object.defineProperty(server.env, envKey, {
+            value: strVal,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          parseWarnings.push(
+            `Unparsed TOML env value for mcp_servers.${slug} at line ${startLineNum}.`
+          );
+        }
+      }
+      continue;
+    }
+
+    if (primaryField === "http_headers" || primaryField === "headers") {
+      if (fieldPath.length === 1) {
+        const tbl = parseTomlInlineTable(rawValPart);
         if (tbl !== null) {
           for (const [k, v] of Object.entries(tbl)) {
             Object.defineProperty(server.headers, k, {
@@ -912,18 +1364,72 @@ function parseCodexTomlServers(tomlText: string): ParsedServerBlock[] {
               configurable: true,
             });
           }
+        } else {
+          parseWarnings.push(
+            `Unparsed TOML headers inline table for mcp_servers.${slug} at line ${startLineNum}.`
+          );
+        }
+      } else {
+        const headerKey = fieldPath.slice(1).join(".");
+        const strVal = unquoteTomlString(rawValPart);
+        if (strVal !== null && !PROTOTYPE_POLLUTION_KEYS.has(headerKey)) {
+          Object.defineProperty(server.headers, headerKey, {
+            value: strVal,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          parseWarnings.push(
+            `Unparsed TOML header value for mcp_servers.${slug} at line ${startLineNum}.`
+          );
+        }
+      }
+      continue;
+    }
+
+    if (fieldPath.length === 1) {
+      if (primaryField === "command") {
+        const strVal = unquoteTomlString(rawValPart);
+        if (strVal !== null) server.command = strVal;
+      } else if (primaryField === "url") {
+        const strVal = unquoteTomlString(rawValPart);
+        if (strVal !== null) server.url = strVal;
+      } else if (primaryField === "args") {
+        const arr = parseTomlStringArray(rawValPart);
+        if (arr !== null) {
+          server.args = arr;
+        } else {
+          parseWarnings.push(
+            `Unparsed TOML args array for mcp_servers.${slug} at line ${startLineNum}.`
+          );
+        }
+      } else {
+        const extra = parseTomlScalarExtra(rawValPart);
+        if (extra !== undefined) {
+          Object.defineProperty(server.extraFields, primaryField, {
+            value: extra,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
       }
     }
   }
 
-  return [...servers.values()];
+  return { servers: [...servers.values()], parseWarnings };
 }
 
 function formatTomlKeySegment(segment: string): string {
   return /^[A-Za-z0-9_-]+$/.test(segment) ? segment : JSON.stringify(segment);
 }
 
+/**
+ * Rewrites migrated `[mcp_servers.<slug>]` (and sub-tables) in a Codex TOML file
+ * while preserving all unrelated tables, `[[array-of-tables]]`, and comments/blank
+ * lines belonging to subsequent sections.
+ */
 function rewriteCodexToml(
   originalToml: string,
   migratedSlugs: ReadonlySet<string>,
@@ -931,29 +1437,97 @@ function rewriteCodexToml(
 ): string {
   const lines = originalToml.split(/\r?\n/);
   const keptLines: string[] = [];
+  let pendingTrailingLines: string[] = [];
   let skipCurrentSection = false;
+  let inRootMcpServersTable = false;
+  let skippingMultilineValue = false;
+  let multilineBuffer = "";
 
   for (const rawLine of lines) {
-    const cleaned = stripTomlComment(rawLine).trim();
-    if (cleaned.startsWith("[") && cleaned.endsWith("]") && !cleaned.startsWith("[[")) {
-      const segs = parseTomlHeaderSegments(cleaned.slice(1, -1).trim());
-      if (
-        segs[0] === "mcp_servers" &&
-        segs[1] !== undefined &&
-        migratedSlugs.has(segs[1])
-      ) {
-        skipCurrentSection = true;
-        continue;
+    if (skippingMultilineValue) {
+      multilineBuffer += `\n${rawLine}`;
+      if (isTomlValueComplete(multilineBuffer)) {
+        skippingMultilineValue = false;
+        multilineBuffer = "";
       }
-      skipCurrentSection = false;
+      continue;
     }
 
-    if (!skipCurrentSection) {
-      keptLines.push(rawLine);
+    const trimmed = rawLine.trim();
+    const cleaned = stripTomlLineComment(rawLine).trim();
+
+    const header = parseTomlHeaderLine(cleaned);
+    if (header) {
+      const isMigratedServerSection =
+        !header.isArrayTable &&
+        header.segments[0] === "mcp_servers" &&
+        header.segments[1] !== undefined &&
+        migratedSlugs.has(header.segments[1]);
+
+      if (skipCurrentSection && !isMigratedServerSection) {
+        // Flush leading comments & blank lines that belong to this upcoming kept section
+        keptLines.push(...pendingTrailingLines);
+        pendingTrailingLines = [];
+      } else if (isMigratedServerSection) {
+        pendingTrailingLines = [];
+      }
+
+      skipCurrentSection = isMigratedServerSection;
+      inRootMcpServersTable =
+        !header.isArrayTable &&
+        header.segments.length === 1 &&
+        header.segments[0] === "mcp_servers";
+
+      if (!skipCurrentSection) {
+        keptLines.push(rawLine);
+      }
+      continue;
     }
+
+    if (skipCurrentSection) {
+      if (trimmed === "" || trimmed.startsWith("#")) {
+        pendingTrailingLines.push(rawLine);
+      } else {
+        // Non-comment body line of the skipped section: earlier comments were internal
+        pendingTrailingLines = [];
+        const eqIdx = findTopLevelEquals(rawLine);
+        if (eqIdx !== -1) {
+          const valPart = rawLine.slice(eqIdx + 1).trim();
+          if (!isTomlValueComplete(valPart)) {
+            skippingMultilineValue = true;
+            multilineBuffer = valPart;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Handle dotted keys inside bare `[mcp_servers]` (e.g. `github.env.TOKEN = "..."`)
+    if (inRootMcpServersTable && cleaned.length > 0) {
+      const eqIdx = findTopLevelEquals(rawLine);
+      if (eqIdx !== -1) {
+        const keySegs = parseTomlKeyPath(rawLine.slice(0, eqIdx).trim());
+        if (keySegs[0] !== undefined && migratedSlugs.has(keySegs[0])) {
+          const valPart = rawLine.slice(eqIdx + 1).trim();
+          if (!isTomlValueComplete(valPart)) {
+            skippingMultilineValue = true;
+            multilineBuffer = valPart;
+          }
+          continue;
+        }
+      }
+    }
+
+    keptLines.push(rawLine);
   }
 
-  // Trim trailing empty lines before appending rewritten server blocks
+  // Preserve any trailing comments that appeared after a blank line at EOF
+  if (
+    pendingTrailingLines.some((l) => l.trim().startsWith("#"))
+  ) {
+    keptLines.push(...pendingTrailingLines);
+  }
+
   while (keptLines.length > 0 && keptLines[keptLines.length - 1]?.trim() === "") {
     keptLines.pop();
   }
@@ -961,7 +1535,15 @@ function rewriteCodexToml(
   const rewrittenBlocks: string[] = [];
   for (const slug of migratedSlugs) {
     const headerKey = formatTomlKeySegment(slug);
-    const args = ["-y", "sealdock", "proxy", "--server", slug, "--client", clientName];
+    const args = [
+      "-y",
+      "sealdock",
+      "proxy",
+      "--server",
+      slug,
+      "--client",
+      clientName,
+    ];
     rewrittenBlocks.push(
       `[mcp_servers.${headerKey}]`,
       `command = "npx"`,
@@ -975,7 +1557,7 @@ function rewriteCodexToml(
 }
 
 // ---------------------------------------------------------------------------
-// JSON MCP Config Parsing & Secret Extraction
+// JSON MCP Config Parsing (including Claude Code `projects.*.mcpServers`)
 // ---------------------------------------------------------------------------
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -1000,20 +1582,27 @@ function extractStringRecord(value: unknown): Record<string, string> {
   return out;
 }
 
-function parseJsonMcpServers(
-  rootObj: Record<string, unknown>
-): { containerKey: string; servers: ParsedServerBlock[] } {
-  const containerKey = isPlainRecord(rootObj.mcpServers)
-    ? "mcpServers"
-    : isPlainRecord(rootObj.servers)
-      ? "servers"
-      : "mcpServers";
-
-  const container = rootObj[containerKey];
-  if (!isPlainRecord(container)) {
-    return { containerKey, servers: [] };
+function extractExtraFields(rawEntry: Record<string, unknown>): Record<string, unknown> {
+  const extra = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(rawEntry)) {
+    if (PROTOTYPE_POLLUTION_KEYS.has(k) || KNOWN_JSON_SERVER_KEYS.has(k)) {
+      continue;
+    }
+    Object.defineProperty(extra, k, {
+      value: v,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
+  return extra;
+}
 
+function extractServersFromContainer(
+  container: Record<string, unknown>,
+  containerKey: string,
+  projectPath?: string
+): ParsedServerBlock[] {
   const servers: ParsedServerBlock[] = [];
   for (const [slug, rawEntry] of Object.entries(container)) {
     if (PROTOTYPE_POLLUTION_KEYS.has(slug) || !isPlainRecord(rawEntry)) {
@@ -1026,6 +1615,7 @@ function parseJsonMcpServers(
     servers.push({
       slug,
       containerKey,
+      projectPath,
       command:
         typeof rawEntry.command === "string" ? rawEntry.command : undefined,
       args,
@@ -1036,11 +1626,102 @@ function parseJsonMcpServers(
             ? rawEntry.serverUrl
             : undefined,
       env: extractStringRecord(rawEntry.env),
-      headers: extractStringRecord(rawEntry.headers),
+      headers: extractStringRecord(rawEntry.headers ?? rawEntry.http_headers),
+      extraFields: extractExtraFields(rawEntry),
     });
+  }
+  return servers;
+}
+
+function parseJsonMcpServers(
+  rootObj: Record<string, unknown>
+): { containerKey: string; servers: ParsedServerBlock[] } {
+  const containerKey = isPlainRecord(rootObj.mcpServers)
+    ? "mcpServers"
+    : isPlainRecord(rootObj.servers)
+      ? "servers"
+      : "mcpServers";
+
+  const servers: ParsedServerBlock[] = [];
+  const topContainer = rootObj[containerKey];
+  if (isPlainRecord(topContainer)) {
+    servers.push(...extractServersFromContainer(topContainer, containerKey));
+  }
+
+  // Claude Code `~/.claude.json` project-scoped servers under `projects.<path>.mcpServers`
+  if (isPlainRecord(rootObj.projects)) {
+    for (const [projPath, projVal] of Object.entries(rootObj.projects)) {
+      if (PROTOTYPE_POLLUTION_KEYS.has(projPath) || !isPlainRecord(projVal)) {
+        continue;
+      }
+      if (isPlainRecord(projVal.mcpServers)) {
+        servers.push(
+          ...extractServersFromContainer(
+            projVal.mcpServers,
+            "projects",
+            projPath
+          )
+        );
+      }
+    }
   }
 
   return { containerKey, servers };
+}
+
+function detectUrlSecrets(rawUrl: string): DetectedSecretMatch[] {
+  const matches: DetectedSecretMatch[] = [];
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    parsed = null;
+  }
+
+  if (parsed) {
+    if (parsed.password) {
+      const decodedPass = decodeURIComponent(parsed.password);
+      const confidence =
+        classifyConfigSecret("DATABASE_PASSWORD", decodedPass) ?? "high";
+      matches.push({
+        fieldName: "url.password",
+        location: "url_userinfo",
+        key: "password",
+        rawValue: decodedPass,
+        previewMasked: maskSecretPreview(decodedPass),
+        confidence,
+      });
+    }
+
+    for (const [paramKey, paramVal] of parsed.searchParams.entries()) {
+      const confidence = classifyConfigSecret(paramKey, paramVal);
+      if (confidence) {
+        matches.push({
+          fieldName: `url.query.${paramKey}`,
+          location: "url_query",
+          key: paramKey,
+          rawValue: paramVal,
+          previewMasked: maskSecretPreview(paramVal),
+          confidence,
+        });
+      }
+    }
+    return matches;
+  }
+
+  // Non-standard URI fallback
+  const fallbackConfidence = classifyConfigSecret("DATABASE_URL", rawUrl);
+  if (fallbackConfidence) {
+    matches.push({
+      fieldName: "url",
+      location: "url_userinfo",
+      key: "url",
+      rawValue: rawUrl,
+      previewMasked: maskSecretPreview(rawUrl),
+      confidence: fallbackConfidence,
+    });
+  }
+  return matches;
 }
 
 function detectServerSecrets(server: ParsedServerBlock): DetectedSecretMatch[] {
@@ -1052,6 +1733,7 @@ function detectServerSecrets(server: ParsedServerBlock): DetectedSecretMatch[] {
       matches.push({
         fieldName,
         location: "env",
+        key: fieldName,
         rawValue,
         previewMasked: maskSecretPreview(rawValue),
         confidence,
@@ -1064,7 +1746,8 @@ function detectServerSecrets(server: ParsedServerBlock): DetectedSecretMatch[] {
     if (confidence) {
       matches.push({
         fieldName,
-        location: "headers",
+        location: "header",
+        key: fieldName,
         rawValue,
         previewMasked: maskSecretPreview(rawValue),
         confidence,
@@ -1073,16 +1756,7 @@ function detectServerSecrets(server: ParsedServerBlock): DetectedSecretMatch[] {
   }
 
   if (server.url) {
-    const urlConfidence = classifyConfigSecret("DATABASE_URL", server.url);
-    if (urlConfidence) {
-      matches.push({
-        fieldName: "url",
-        location: "url",
-        rawValue: server.url,
-        previewMasked: maskSecretPreview(server.url),
-        confidence: urlConfidence,
-      });
-    }
+    matches.push(...detectUrlSecrets(server.url));
   }
 
   if (server.args) {
@@ -1090,14 +1764,17 @@ function detectServerSecrets(server: ParsedServerBlock): DetectedSecretMatch[] {
       const arg = server.args[i]!;
       const eqIdx = arg.indexOf("=");
       if (eqIdx > 0 && arg.startsWith("-")) {
+        const rawPrefix = arg.slice(0, eqIdx + 1);
         const flagName = arg.slice(0, eqIdx).replace(/^-+/, "");
         const flagVal = arg.slice(eqIdx + 1);
         const confidence = classifyConfigSecret(flagName, flagVal);
         if (confidence) {
           matches.push({
             fieldName: flagName || `arg_${i}`,
-            location: "args",
+            location: "arg",
+            key: flagName || `arg_${i}`,
             argIndex: i,
+            argPrefix: rawPrefix,
             rawValue: flagVal,
             previewMasked: maskSecretPreview(flagVal),
             confidence,
@@ -1111,7 +1788,8 @@ function detectServerSecrets(server: ParsedServerBlock): DetectedSecretMatch[] {
           if (prevConfidence) {
             matches.push({
               fieldName: prevFlag || `arg_${i}`,
-              location: "args",
+              location: "arg",
+              key: prevFlag || `arg_${i}`,
               argIndex: i,
               rawValue: arg,
               previewMasked: maskSecretPreview(arg),
@@ -1124,7 +1802,8 @@ function detectServerSecrets(server: ParsedServerBlock): DetectedSecretMatch[] {
         if (patternCheck.count > 0) {
           matches.push({
             fieldName: `arg_${i}`,
-            location: "args",
+            location: "arg",
+            key: `arg_${i}`,
             argIndex: i,
             rawValue: arg,
             previewMasked: maskSecretPreview(arg),
@@ -1136,6 +1815,46 @@ function detectServerSecrets(server: ParsedServerBlock): DetectedSecretMatch[] {
   }
 
   return matches;
+}
+
+function redactUrlWithPlaceholders(
+  rawUrl: string,
+  urlMatches: readonly DetectedSecretMatch[],
+  placeholderForMatch?: (match: DetectedSecretMatch) => string
+): string {
+  if (urlMatches.length === 0) {
+    return PATTERN_SCRUBBER.scrubText(rawUrl).value;
+  }
+
+  try {
+    const parsed = new URL(rawUrl);
+    const literalReplacements: Array<{ encoded: string; raw: string }> = [];
+    for (const match of urlMatches) {
+      const replacement = placeholderForMatch
+        ? placeholderForMatch(match)
+        : `[REDACTED:${match.fieldName}]`;
+      if (match.location === "url_userinfo" && parsed.password) {
+        parsed.password = replacement;
+        literalReplacements.push({
+          encoded: encodeURIComponent(replacement),
+          raw: replacement,
+        });
+      } else if (match.location === "url_query") {
+        parsed.searchParams.set(match.key, replacement);
+        literalReplacements.push({
+          encoded: encodeURIComponent(replacement),
+          raw: replacement,
+        });
+      }
+    }
+    let out = parsed.toString();
+    for (const item of literalReplacements) {
+      out = out.replace(item.encoded, item.raw);
+    }
+    return out;
+  } catch {
+    return "[REDACTED:url]";
+  }
 }
 
 function buildSealdockProxyEntry(
@@ -1151,19 +1870,46 @@ function buildSealdockProxyEntry(
 function redactServerForDiffPreview(
   server: ParsedServerBlock,
   matches: readonly DetectedSecretMatch[]
-): Record<string, unknown> {
-  const secretFieldSet = new Set(matches.map((m) => `${m.location}:${m.fieldName}`));
+): {
+  preview: Record<string, unknown>;
+  commandPreview?: string;
+  argsPreview?: string[];
+  urlPreview?: string;
+} {
+  const secretFieldSet = new Set(
+    matches.map((m) => `${m.location}:${m.key}`)
+  );
   const preview: Record<string, unknown> = {};
 
-  if (server.command !== undefined) preview.command = server.command;
-  if (server.args !== undefined) {
-    preview.args = server.args.map((arg, idx) => {
-      const hit = matches.find((m) => m.location === "args" && m.argIndex === idx);
-      return hit ? `[REDACTED:${hit.fieldName}]` : arg;
-    });
+  let commandPreview: string | undefined;
+  if (server.command !== undefined) {
+    commandPreview = PATTERN_SCRUBBER.scrubText(server.command).value;
+    preview.command = commandPreview;
   }
+
+  let argsPreview: string[] | undefined;
+  if (server.args !== undefined) {
+    argsPreview = server.args.map((arg, idx) => {
+      const hit = matches.find(
+        (m) => m.location === "arg" && m.argIndex === idx
+      );
+      if (hit) {
+        return hit.argPrefix
+          ? `${hit.argPrefix}${hit.previewMasked}`
+          : `[REDACTED:${hit.fieldName}]`;
+      }
+      return PATTERN_SCRUBBER.scrubText(arg).value;
+    });
+    preview.args = argsPreview;
+  }
+
+  let urlPreview: string | undefined;
   if (server.url !== undefined) {
-    preview.url = secretFieldSet.has("url:url") ? "[REDACTED:url]" : server.url;
+    const urlMatches = matches.filter(
+      (m) => m.location === "url_userinfo" || m.location === "url_query"
+    );
+    urlPreview = redactUrlWithPlaceholders(server.url, urlMatches);
+    preview.url = urlPreview;
   }
 
   const envKeys = Object.keys(server.env);
@@ -1172,7 +1918,7 @@ function redactServerForDiffPreview(
     for (const k of envKeys) {
       redactedEnv[k] = secretFieldSet.has(`env:${k}`)
         ? maskSecretPreview(server.env[k]!)
-        : server.env[k]!;
+        : PATTERN_SCRUBBER.scrubText(server.env[k]!).value;
     }
     preview.env = redactedEnv;
   }
@@ -1181,34 +1927,50 @@ function redactServerForDiffPreview(
   if (headerKeys.length > 0) {
     const redactedHeaders: Record<string, string> = {};
     for (const k of headerKeys) {
-      redactedHeaders[k] = secretFieldSet.has(`headers:${k}`)
+      redactedHeaders[k] = secretFieldSet.has(`header:${k}`)
         ? maskSecretPreview(server.headers[k]!)
-        : server.headers[k]!;
+        : PATTERN_SCRUBBER.scrubText(server.headers[k]!).value;
     }
     preview.headers = redactedHeaders;
   }
 
-  return preview;
+  return { preview, commandPreview, argsPreview, urlPreview };
 }
 
 function buildProposedReplacements(
   servers: readonly ParsedServerBlock[],
-  matchesBySlug: ReadonlyMap<string, DetectedSecretMatch[]>,
+  matchesByServerKey: ReadonlyMap<string, DetectedSecretMatch[]>,
   clientName: SupportedClientName
 ): ProposedServerReplacement[] {
   const replacements: ProposedServerReplacement[] = [];
   for (const server of servers) {
-    const matches = matchesBySlug.get(server.slug) ?? [];
+    const key = serverCompositeKey(server);
+    const matches = matchesByServerKey.get(key) ?? [];
     if (matches.length === 0) {
       continue;
     }
     replacements.push({
       slug: server.slug,
-      beforeRedacted: redactServerForDiffPreview(server, matches),
+      ...(server.projectPath ? { projectPath: server.projectPath } : {}),
+      beforeRedacted: redactServerForDiffPreview(server, matches).preview,
       after: buildSealdockProxyEntry(server.slug, clientName),
     });
   }
   return replacements;
+}
+
+function serverCompositeKey(server: {
+  slug: string;
+  projectPath?: string;
+}): string {
+  return server.projectPath ? `${server.projectPath}::${server.slug}` : server.slug;
+}
+
+function inferMcpTransport(server: ParsedServerBlock): McpTransport {
+  if (server.url) {
+    return /\/sse(?:$|\?)/i.test(server.url) ? "sse" : "streamable_http";
+  }
+  return "stdio";
 }
 
 function analyzeConfigContent(
@@ -1218,13 +1980,13 @@ function analyzeConfigContent(
   rawText: string
 ): {
   target: ScannedConfigTarget;
-  parsedJsonRoot?: Record<string, unknown>;
+  parsedServers: ParsedServerBlock[];
   containerKey: string;
-  matchesBySlug: Map<string, DetectedSecretMatch[]>;
+  matchesByServerKey: Map<string, DetectedSecretMatch[]>;
 } {
   let servers: ParsedServerBlock[];
   let containerKey = "mcpServers";
-  let parsedJsonRoot: Record<string, unknown> | undefined;
+  let parseWarnings: string[] = [];
 
   if (format === "json") {
     let parsed: unknown;
@@ -1233,9 +1995,7 @@ function analyzeConfigContent(
     } catch (err) {
       throw new ConfigScannerError(
         "SCANNER_PARSE_ERROR",
-        `Failed to parse JSON config "${configPath}": ${
-          err instanceof Error ? err.message : String(err)
-        }`
+        `Failed to parse JSON config "${configPath}": ${sanitizeJsonParseError(err)}`
       );
     }
     if (!isPlainRecord(parsed)) {
@@ -1244,22 +2004,24 @@ function analyzeConfigContent(
         `Expected top-level JSON object in "${configPath}".`
       );
     }
-    parsedJsonRoot = parsed;
     const extracted = parseJsonMcpServers(parsed);
     containerKey = extracted.containerKey;
     servers = extracted.servers;
   } else {
     containerKey = "mcp_servers";
-    servers = parseCodexTomlServers(rawText);
+    const tomlRes = parseCodexTomlServers(rawText);
+    servers = tomlRes.servers;
+    parseWarnings = tomlRes.parseWarnings;
   }
 
-  const matchesBySlug = new Map<string, DetectedSecretMatch[]>();
+  const matchesByServerKey = new Map<string, DetectedSecretMatch[]>();
   const scannedServers: ScannedServerEntry[] = [];
   const allFindings: DiscoveredPlaintextSecret[] = [];
 
   for (const server of servers) {
+    const key = serverCompositeKey(server);
     const matches = detectServerSecrets(server);
-    matchesBySlug.set(server.slug, matches);
+    matchesByServerKey.set(key, matches);
 
     const serverFindings: DiscoveredPlaintextSecret[] = matches.map((m) => ({
       clientName,
@@ -1271,19 +2033,30 @@ function analyzeConfigContent(
     }));
 
     allFindings.push(...serverFindings);
+
+    // H1: NEVER expose raw args/url/env/headers in ScannedServerEntry — use redacted preview only!
+    const redacted = redactServerForDiffPreview(server, matches);
     scannedServers.push({
       slug: server.slug,
       containerKey: server.containerKey,
-      command: server.command,
-      args: server.args,
-      url: server.url,
+      ...(server.projectPath ? { projectPath: server.projectPath } : {}),
+      ...(redacted.commandPreview !== undefined
+        ? { command: redacted.commandPreview }
+        : {}),
+      ...(redacted.argsPreview !== undefined
+        ? { argsPreview: redacted.argsPreview }
+        : {}),
+      ...(redacted.urlPreview !== undefined
+        ? { urlPreview: redacted.urlPreview }
+        : {}),
+      redactedPreview: redacted.preview,
       findings: serverFindings,
     });
   }
 
   const proposedReplacements = buildProposedReplacements(
     servers,
-    matchesBySlug,
+    matchesByServerKey,
     clientName
   );
   const proposedDiffJson = JSON.stringify(
@@ -1305,25 +2078,116 @@ function analyzeConfigContent(
       servers: scannedServers,
       findings: allFindings,
       riskCount: allFindings.length,
+      parseWarnings,
       proposedReplacements,
       proposedDiffJson,
     },
-    parsedJsonRoot,
+    parsedServers: servers,
     containerKey,
-    matchesBySlug,
+    matchesByServerKey,
   };
 }
 
+/**
+ * Generates a collision-resistant Vault secret name scoped by an 8-hex-char
+ * SHA-256 digest of the canonical `configPath` (plus optional project path),
+ * preventing an untrusted workspace config from colliding with a user's global
+ * config secret of the same server slug and field name.
+ */
 function normalizeVaultSecretName(
   clientName: string,
+  configPath: string,
   serverSlug: string,
-  fieldName: string
+  fieldName: string,
+  projectPath?: string
 ): string {
-  const raw = `${clientName}.${serverSlug}.${fieldName}`
+  const pathKey = projectPath
+    ? `${path.resolve(configPath)}::${projectPath}`
+    : path.resolve(configPath);
+  const pathHash = crypto
+    .createHash("sha256")
+    .update(pathKey, "utf8")
+    .digest("hex")
+    .slice(0, 8);
+
+  const raw = `${clientName}.${pathHash}.${serverSlug}.${fieldName}`
     .replace(/[^A-Za-z0-9._:-]+/g, "_")
     .replace(/^[^A-Za-z0-9]+/, "");
-  const safe = raw.length > 0 ? raw : `secret_${crypto.randomBytes(4).toString("hex")}`;
+  const safe =
+    raw.length > 0
+      ? raw
+      : `cfg_${pathHash}_${crypto.randomBytes(4).toString("hex")}`;
   return safe.slice(0, 128);
+}
+
+function buildScrubbedUpstreamDefinition(
+  server: ParsedServerBlock,
+  serverId: string,
+  matches: readonly DetectedSecretMatch[],
+  secretBindings: readonly MigratedSecretBinding[]
+): MigratedUpstreamServerDefinition {
+  const bindingByKey = new Map<string, MigratedSecretBinding>();
+  for (const b of secretBindings) {
+    const lookup =
+      b.location === "arg" ? `arg:${b.argIndex}` : `${b.location}:${b.key}`;
+    bindingByKey.set(lookup, b);
+  }
+
+  const plainEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(server.env)) {
+    if (!bindingByKey.has(`env:${k}`)) {
+      plainEnv[k] = v;
+    }
+  }
+
+  const plainHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(server.headers)) {
+    if (!bindingByKey.has(`header:${k}`)) {
+      plainHeaders[k] = v;
+    }
+  }
+
+  let scrubbedArgs: string[] | undefined;
+  if (server.args !== undefined) {
+    scrubbedArgs = server.args.map((arg, idx) => {
+      const binding = bindingByKey.get(`arg:${idx}`);
+      if (!binding) {
+        return arg;
+      }
+      const placeholder = `\${SEALDOCK_SECRET:${binding.secretName}}`;
+      return binding.argPrefix
+        ? `${binding.argPrefix}${placeholder}`
+        : placeholder;
+    });
+  }
+
+  let scrubbedUrl: string | undefined;
+  if (server.url !== undefined) {
+    const urlMatches = matches.filter(
+      (m) => m.location === "url_userinfo" || m.location === "url_query"
+    );
+    scrubbedUrl = redactUrlWithPlaceholders(server.url, urlMatches, (m) => {
+      const b = bindingByKey.get(`${m.location}:${m.key}`);
+      return b
+        ? `\${SEALDOCK_SECRET:${b.secretName}}`
+        : `[REDACTED:${m.fieldName}]`;
+    });
+  }
+
+  return {
+    slug: server.slug,
+    serverId,
+    containerKey: server.containerKey,
+    ...(server.projectPath ? { projectPath: server.projectPath } : {}),
+    transport: inferMcpTransport(server),
+    ...(server.command !== undefined ? { command: server.command } : {}),
+    ...(scrubbedArgs !== undefined ? { args: scrubbedArgs } : {}),
+    ...(scrubbedUrl !== undefined ? { url: scrubbedUrl } : {}),
+    plainEnv,
+    plainHeaders,
+    extraFields: { ...server.extraFields },
+    secretBindings: [...secretBindings],
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,8 +2196,10 @@ function normalizeVaultSecretName(
 
 /**
  * Read-only Dry-Run scanner across supported MCP clients (Claude Desktop,
- * Claude Code, Cursor, Codex TOML, Windsurf, Antigravity, Gemini CLI).
- * Refuses symlinks and files > 2 MiB. Never modifies any file on disk.
+ * Claude Code including `projects.*.mcpServers`, Cursor, Codex TOML, Windsurf,
+ * Antigravity, Gemini CLI). Refuses symlinks, non-regular files (including
+ * FIFOs via `O_NONBLOCK`), and files > 2 MiB. Never modifies any file on disk
+ * and NEVER includes plaintext secrets in its returned report.
  */
 export function scanConfigs(options: ScanConfigsOptions = {}): ConfigScanReport {
   const probes = getDefaultClientConfigProbes(options);
@@ -1347,10 +2213,7 @@ export function scanConfigs(options: ScanConfigsOptions = {}): ConfigScanReport 
       fileData = readRegularFileBounded(probe.configPath);
     } catch (err) {
       if (err instanceof ConfigScannerError) {
-        const reasonMap: Record<
-          string,
-          SkippedConfigFile["reason"]
-        > = {
+        const reasonMap: Record<string, SkippedConfigFile["reason"]> = {
           SCANNER_SYMLINK_FORBIDDEN: "symlink_forbidden",
           SCANNER_FILE_TOO_LARGE: "file_too_large",
           SCANNER_NOT_REGULAR_FILE: "not_regular_file",
@@ -1375,7 +2238,7 @@ export function scanConfigs(options: ScanConfigsOptions = {}): ConfigScanReport 
         clientName: probe.clientName,
         configPath: probe.configPath,
         reason: "parse_error",
-        detail: err instanceof Error ? err.message : String(err),
+        detail: "Failed to read config file.",
       });
       continue;
     }
@@ -1395,7 +2258,10 @@ export function scanConfigs(options: ScanConfigsOptions = {}): ConfigScanReport 
         clientName: probe.clientName,
         configPath: probe.configPath,
         reason: "parse_error",
-        detail: err instanceof Error ? err.message : String(err),
+        detail:
+          err instanceof ConfigScannerError
+            ? err.message
+            : "Failed to parse config file.",
       });
     }
   }
@@ -1413,7 +2279,22 @@ export function scanConfigs(options: ScanConfigsOptions = {}): ConfigScanReport 
  * Atomically backs up a client MCP config at `0600`, encrypts all discovered
  * plaintext secrets into `VaultService` with minimal per-server scoping, and
  * atomically rewrites the original config to route through Sealdock proxy
- * while preserving all unrelated config fields.
+ * while preserving original formatting (JSON indentation, unrelated JSON fields,
+ * and unrelated TOML sections/`[[array-of-tables]]`/comments).
+ *
+ * **Stage 2 Persistence Contract**: Persisting the migrated upstream server
+ * definitions into SQLite `mcp_servers` and `secret_bindings_json` is owned by
+ * Stage 2 (`@sealdock/cli` / Daemon orchestration). To support that cleanly,
+ * `migrateConfig()` returns complete scrubbed upstream definitions in
+ * `result.migratedServers` along with exact `secretBindings` (`location`, `key`,
+ * `argIndex`, `secretId`, `secretName`) so Stage 2 can write `mcp_servers`
+ * without ever re-reading the plaintext `.bak` file.
+ *
+ * **Fail-Closed Conflict Policy**: Vault secret names include an 8-char SHA-256
+ * hash of `configPath`. If a secret name still collides, `migrateConfig()`
+ * refuses by default (`onConflict: "fail"`) without modifying Vault or disk.
+ * Only explicit `onConflict: "rotate"` permits rotating an existing secret, and
+ * `scopedServerIds` is NEVER widened unless `allowScopeMerge: true` is also set.
  */
 export function migrateConfig(
   target: MigrateConfigTarget,
@@ -1439,11 +2320,11 @@ export function migrateConfig(
     ? new Set(target.serverSlugs)
     : null;
 
-  const targetServers = analyzed.target.servers.filter((srv) => {
+  const targetServers = analyzed.parsedServers.filter((srv) => {
     if (selectedSlugSet && !selectedSlugSet.has(srv.slug)) {
       return false;
     }
-    const matches = analyzed.matchesBySlug.get(srv.slug) ?? [];
+    const matches = analyzed.matchesByServerKey.get(serverCompositeKey(srv)) ?? [];
     return matches.length > 0;
   });
 
@@ -1455,9 +2336,47 @@ export function migrateConfig(
       configPath: resolvedPath,
       clientName: target.clientName,
       migratedSecrets: [],
+      migratedServers: [],
       updatedServers: targetServers.map((s) => s.slug),
       proposedDiffJson: analyzed.target.proposedDiffJson,
     };
+  }
+
+  const resolveServerId = options.serverIdResolver ?? ((slug: string) => slug);
+  const onConflict = options.onConflict ?? "fail";
+  const allowScopeMerge = options.allowScopeMerge === true;
+
+  // 0. Pre-flight conflict & scope check BEFORE creating backup or writing Vault/disk
+  for (const srv of targetServers) {
+    const serverId = resolveServerId(srv.slug);
+    const matches = analyzed.matchesByServerKey.get(serverCompositeKey(srv)) ?? [];
+    for (const match of matches) {
+      const secretName = normalizeVaultSecretName(
+        target.clientName,
+        resolvedPath,
+        srv.slug,
+        match.fieldName,
+        srv.projectPath
+      );
+      const existing = vaultService.getSecretSummary(secretName);
+      if (existing) {
+        if (onConflict !== "rotate") {
+          throw new ConfigScannerError(
+            "SCANNER_SECRET_CONFLICT",
+            `Vault secret "${secretName}" already exists; refusing silent overwrite (pass onConflict: "rotate" to explicitly rotate).`
+          );
+        }
+        if (
+          !existing.scopedServerIds.includes(serverId) &&
+          !allowScopeMerge
+        ) {
+          throw new ConfigScannerError(
+            "SCANNER_SCOPE_MERGE_DENIED",
+            `Vault secret "${secretName}" is not scoped to server "${serverId}"; refusing implicit scope widening (pass allowScopeMerge: true to allow).`
+          );
+        }
+      }
+    }
   }
 
   const secureBackupDir = ensurePrivateBackupDir(options.backupDir);
@@ -1472,32 +2391,45 @@ export function migrateConfig(
 
   // 1. Atomic 0600 backup BEFORE any Vault writes or target edits
   atomicWriteFile(backupPath, originalBytes, 0o600, true);
-  const manifest: BackupManifest = {
+  const unsignedManifest: Omit<BackupManifest, "manifestHmac"> = {
     backupId,
     clientName: target.clientName,
     originalPath: resolvedPath,
     originalSha256,
-    originalMode: originalMode || 0o600,
+    originalMode: (originalMode & 0o666) || 0o600,
     createdAt: Date.now(),
   };
+  const manifest: BackupManifest = options.masterKey
+    ? {
+        ...unsignedManifest,
+        manifestHmac: computeManifestHmac(unsignedManifest, options.masterKey),
+      }
+    : unsignedManifest;
   atomicWriteFile(metaPath, JSON.stringify(manifest, null, 2), 0o600, true);
 
   // 2. Encrypt secrets into Vault scoped strictly to minimal [serverId]
-  const resolveServerId = options.serverIdResolver ?? ((slug: string) => slug);
   const migratedSecrets: MigratedSecretRecord[] = [];
+  const migratedServers: MigratedUpstreamServerDefinition[] = [];
   const migratedRawValues: string[] = [];
   const migratedSlugs = new Set<string>();
+  const migratedServerKeys = new Set<string>();
 
   for (const srv of targetServers) {
     const serverId = resolveServerId(srv.slug);
-    const matches = analyzed.matchesBySlug.get(srv.slug) ?? [];
+    const key = serverCompositeKey(srv);
+    const matches = analyzed.matchesByServerKey.get(key) ?? [];
     migratedSlugs.add(srv.slug);
+    migratedServerKeys.add(key);
+
+    const serverBindings: MigratedSecretBinding[] = [];
 
     for (const match of matches) {
       const secretName = normalizeVaultSecretName(
         target.clientName,
+        resolvedPath,
         srv.slug,
-        match.fieldName
+        match.fieldName,
+        srv.projectPath
       );
       migratedRawValues.push(match.rawValue);
 
@@ -1510,16 +2442,37 @@ export function migrateConfig(
           sourceHint: `${target.clientName}:${srv.slug}:${match.fieldName}`,
         });
       } catch (err) {
-        if (err instanceof VaultError && err.code === "VAULT_SECRET_ALREADY_EXISTS") {
+        if (
+          err instanceof VaultError &&
+          err.code === "VAULT_SECRET_ALREADY_EXISTS"
+        ) {
+          if (onConflict !== "rotate") {
+            throw new ConfigScannerError(
+              "SCANNER_SECRET_CONFLICT",
+              `Vault secret "${secretName}" already exists; refusing silent overwrite.`
+            );
+          }
           const existing = vaultService.getSecretSummary(secretName);
           if (!existing) {
             throw err;
           }
+          if (
+            !existing.scopedServerIds.includes(serverId) &&
+            !allowScopeMerge
+          ) {
+            throw new ConfigScannerError(
+              "SCANNER_SCOPE_MERGE_DENIED",
+              `Vault secret "${secretName}" is not scoped to "${serverId}"; refusing implicit scope widening.`
+            );
+          }
           const rotated = vaultService.rotateSecret(existing.id, match.rawValue);
-          const mergedScopes = rotated.scopedServerIds.includes(serverId)
-            ? rotated.scopedServerIds
-            : [...rotated.scopedServerIds, serverId];
-          summary = vaultService.updateSecretScopes(existing.id, mergedScopes);
+          summary =
+            !rotated.scopedServerIds.includes(serverId) && allowScopeMerge
+              ? vaultService.updateSecretScopes(existing.id, [
+                  ...rotated.scopedServerIds,
+                  serverId,
+                ])
+              : rotated;
         } else {
           throw err;
         }
@@ -1531,34 +2484,70 @@ export function migrateConfig(
         serverSlug: srv.slug,
         serverId,
         fieldName: match.fieldName,
+        location: match.location,
+        key: match.key,
+        ...(match.argIndex !== undefined ? { argIndex: match.argIndex } : {}),
+        previewMasked: summary.previewMasked,
+      });
+
+      serverBindings.push({
+        location: match.location,
+        key: match.key,
+        ...(match.argIndex !== undefined ? { argIndex: match.argIndex } : {}),
+        ...(match.argPrefix !== undefined ? { argPrefix: match.argPrefix } : {}),
+        secretId: summary.id,
+        secretName: summary.name,
         previewMasked: summary.previewMasked,
       });
     }
+
+    migratedServers.push(
+      buildScrubbedUpstreamDefinition(srv, serverId, matches, serverBindings)
+    );
   }
 
-  // 3. Build rewritten config preserving all unrelated fields
+  // 3. Build rewritten config preserving unrelated fields and original JSON indentation
   let rewrittenText: string;
   if (format === "json") {
+    const indent = detectJsonIndent(originalText);
+    const hadTrailingNewline = originalText.endsWith("\n");
     const rootClone = JSON.parse(originalText) as Record<string, unknown>;
-    const container = rootClone[analyzed.containerKey];
-    if (!isPlainRecord(container)) {
-      throw new ConfigScannerError(
-        "SCANNER_INVALID_TARGET",
-        `Expected "${analyzed.containerKey}" object in "${resolvedPath}".`
-      );
+
+    for (const srv of targetServers) {
+      if (!migratedServerKeys.has(serverCompositeKey(srv))) {
+        continue;
+      }
+      const proxyBlock = buildSealdockProxyEntry(srv.slug, target.clientName);
+
+      if (srv.projectPath && isPlainRecord(rootClone.projects)) {
+        const projObj = rootClone.projects[srv.projectPath];
+        if (isPlainRecord(projObj) && isPlainRecord(projObj.mcpServers)) {
+          Object.defineProperty(projObj.mcpServers, srv.slug, {
+            value: proxyBlock,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      } else {
+        const container = rootClone[srv.containerKey];
+        if (!isPlainRecord(container)) {
+          throw new ConfigScannerError(
+            "SCANNER_INVALID_TARGET",
+            `Expected "${srv.containerKey}" object in "${resolvedPath}".`
+          );
+        }
+        Object.defineProperty(container, srv.slug, {
+          value: proxyBlock,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
     }
 
-    for (const slug of migratedSlugs) {
-      const proxyBlock = buildSealdockProxyEntry(slug, target.clientName);
-      Object.defineProperty(container, slug, {
-        value: proxyBlock,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-
-    rewrittenText = `${JSON.stringify(rootClone, null, 2)}\n`;
+    const serialized = JSON.stringify(rootClone, null, indent);
+    rewrittenText = hadTrailingNewline ? `${serialized}\n` : serialized;
   } else {
     rewrittenText = rewriteCodexToml(
       originalText,
@@ -1577,8 +2566,26 @@ export function migrateConfig(
     }
   }
 
-  // 5. Atomic temp + rename rewrite of the original config file
-  atomicWriteFile(resolvedPath, rewrittenText, originalMode || 0o600, false);
+  // 5. Lost-update guard (L3): re-read & verify SHA-256 right before atomic rename
+  const currentBeforeWrite = readRegularFileBounded(resolvedPath);
+  const currentSha256 = crypto
+    .createHash("sha256")
+    .update(currentBeforeWrite.content)
+    .digest("hex");
+  if (currentSha256 !== originalSha256) {
+    throw new ConfigScannerError(
+      "SCANNER_CONCURRENT_MODIFICATION",
+      `Aborted config rewrite for "${resolvedPath}": file changed concurrently since scan (close the client and retry).`
+    );
+  }
+
+  // 6. Atomic temp + rename rewrite of the original config file
+  atomicWriteFile(
+    resolvedPath,
+    rewrittenText,
+    (originalMode & 0o666) || 0o600,
+    false
+  );
 
   return {
     dryRun: false,
@@ -1587,14 +2594,18 @@ export function migrateConfig(
     configPath: resolvedPath,
     clientName: target.clientName,
     migratedSecrets,
+    migratedServers,
     updatedServers: [...migratedSlugs],
     proposedDiffJson: analyzed.target.proposedDiffJson,
   };
 }
 
 /**
- * Validates `backupId` strictly against path traversal, verifies SHA-256 integrity
- * against the backup manifest, and atomically restores exact original bytes.
+ * Validates `backupId` strictly against path traversal, verifies manifest HMAC
+ * (when present or `masterKey` provided), validates mode bits (`& 0o666`,
+ * rejecting execute/world-write modes such as `0777`), verifies parent directory
+ * ownership/permissions, creates a `0600` reverse backup of the current file,
+ * verifies `.bak` SHA-256 integrity, and atomically restores exact original bytes.
  */
 export function restoreBackup(
   backupId: string,
@@ -1640,12 +2651,65 @@ export function restoreBackup(
     manifest.backupId !== backupId ||
     typeof manifest.originalPath !== "string" ||
     manifest.originalPath.length === 0 ||
-    typeof manifest.originalSha256 !== "string"
+    typeof manifest.originalSha256 !== "string" ||
+    typeof manifest.originalMode !== "number" ||
+    !Number.isInteger(manifest.originalMode)
   ) {
     throw new ConfigScannerError(
       "SCANNER_BACKUP_INTEGRITY_FAILED",
       `Backup manifest for "${backupId}" failed schema validation.`
     );
+  }
+
+  // Reject tampered or dangerous permission bits (execute, special, or world-writable such as 0777)
+  if (
+    manifest.originalMode < 0 ||
+    (manifest.originalMode & ~0o666) !== 0 ||
+    (manifest.originalMode & 0o002) !== 0
+  ) {
+    throw new ConfigScannerError(
+      "SCANNER_BACKUP_INTEGRITY_FAILED",
+      `Backup manifest for "${backupId}" specifies unsafe file mode 0${manifest.originalMode.toString(8)}.`
+    );
+  }
+
+  // Verify HMAC authenticity when masterKey is supplied or manifest carries a signature
+  if (options.masterKey || manifest.manifestHmac !== undefined) {
+    if (!options.masterKey || typeof manifest.manifestHmac !== "string") {
+      throw new ConfigScannerError(
+        "SCANNER_BACKUP_INTEGRITY_FAILED",
+        `Backup manifest for "${backupId}" requires a matching masterKey for HMAC verification.`
+      );
+    }
+    const expectedHmac = computeManifestHmac(
+      {
+        backupId: manifest.backupId,
+        clientName: manifest.clientName,
+        originalPath: manifest.originalPath,
+        originalSha256: manifest.originalSha256,
+        originalMode: manifest.originalMode,
+        createdAt: manifest.createdAt,
+      },
+      options.masterKey
+    );
+    if (!timingSafeEqualHex(manifest.manifestHmac, expectedHmac)) {
+      throw new ConfigScannerError(
+        "SCANNER_BACKUP_INTEGRITY_FAILED",
+        `Backup manifest HMAC verification failed for "${backupId}": manifest may have been tampered with.`
+      );
+    }
+  }
+
+  if (options.expectedOriginalPath !== undefined) {
+    if (
+      path.resolve(manifest.originalPath) !==
+      path.resolve(options.expectedOriginalPath)
+    ) {
+      throw new ConfigScannerError(
+        "SCANNER_BACKUP_INTEGRITY_FAILED",
+        `Backup "${backupId}" target path does not match expected restore destination.`
+      );
+    }
   }
 
   const actualSha256 = crypto
@@ -1660,23 +2724,37 @@ export function restoreBackup(
     );
   }
 
-  atomicWriteFile(
-    manifest.originalPath,
-    backupFile.content,
-    manifest.originalMode || 0o600,
-    false
-  );
+  // Validate target parent directory owner & permissions before writing
+  assertSafeRestoreParentDir(manifest.originalPath);
+
+  // L2: Create a 0600 reverse backup of the current file before overwriting it
+  let reverseBackupPath: string | null = null;
+  try {
+    const currentFile = readRegularFileBounded(manifest.originalPath);
+    const revId = `rev_${Date.now()}_${crypto.randomBytes(8).toString("hex")}`;
+    reverseBackupPath = path.join(secureBackupDir, `${revId}.bak`);
+    atomicWriteFile(reverseBackupPath, currentFile.content, 0o600, true);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const safeMode = (manifest.originalMode & 0o666) || 0o600;
+  atomicWriteFile(manifest.originalPath, backupFile.content, safeMode, false);
 
   return {
     backupId,
     restoredPath: manifest.originalPath,
     sha256: actualSha256,
     bytesRestored: backupFile.content.length,
+    reverseBackupPath,
   };
 }
 
 export interface ConfigScannerOptions extends ScanConfigsOptions {
   backupDir: string;
+  masterKey?: Buffer;
 }
 
 /**
@@ -1704,7 +2782,10 @@ export class ConfigScanner {
   ): MigrateConfigResult {
     return migrateConfig(target, vaultService, {
       backupDir: overrides.backupDir ?? this.options.backupDir,
+      masterKey: overrides.masterKey ?? this.options.masterKey,
       serverIdResolver: overrides.serverIdResolver,
+      onConflict: overrides.onConflict,
+      allowScopeMerge: overrides.allowScopeMerge,
       dryRun: overrides.dryRun,
     });
   }
@@ -1715,6 +2796,8 @@ export class ConfigScanner {
   ): RestoreBackupResult {
     return restoreBackup(backupId, {
       backupDir: overrides.backupDir ?? this.options.backupDir,
+      masterKey: overrides.masterKey ?? this.options.masterKey,
+      expectedOriginalPath: overrides.expectedOriginalPath,
     });
   }
 }

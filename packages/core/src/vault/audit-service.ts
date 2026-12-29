@@ -1,7 +1,13 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { z } from "zod";
 import type { SealdockDatabase } from "../db/index.js";
-import { deriveSubKey, sanitizeDisplayText } from "../security/index.js";
+import {
+  deriveSubKey,
+  enforcePosixModeAndOwner,
+  sanitizeDisplayText,
+} from "../security/index.js";
 import {
   AuditDecisionSchema,
   RiskLevelSchema,
@@ -16,11 +22,17 @@ export const AUDIT_GENESIS_PREV_HASH = "0".repeat(64);
 export const MAX_AUDIT_ARGS_SUMMARY_LENGTH = 2048;
 export const DEFAULT_AUDIT_QUERY_LIMIT = 50;
 export const MAX_AUDIT_QUERY_LIMIT = 1000;
+export const MAX_AUDIT_QUERY_OFFSET = 1_000_000;
+export const DEFAULT_MAX_EXPORT_ROWS = 100_000;
+
+const CHECKPOINT_HMAC_DOMAIN = "sealdock:v1:audit-checkpoint:";
 
 export type AuditErrorCode =
+  | "AUDIT_KEY_REQUIRED"
   | "AUDIT_VALIDATION_ERROR"
   | "AUDIT_DESTROYED"
-  | "AUDIT_EXPORT_ERROR";
+  | "AUDIT_EXPORT_ERROR"
+  | "AUDIT_CHECKPOINT_ERROR";
 
 export class AuditError extends Error {
   public readonly code: AuditErrorCode;
@@ -61,7 +73,7 @@ export const AuditQueryFiltersSchema = z.object({
   since: z.number().int().nonnegative().optional(),
   until: z.number().int().nonnegative().optional(),
   limit: z.number().int().min(1).max(MAX_AUDIT_QUERY_LIMIT).optional(),
-  offset: z.number().int().min(0).optional(),
+  offset: z.number().int().min(0).max(MAX_AUDIT_QUERY_OFFSET).optional(),
   order: z.enum(["asc", "desc"]).optional(),
 });
 export type AuditQueryFilters = z.input<typeof AuditQueryFiltersSchema>;
@@ -94,29 +106,62 @@ export interface AuditQueryResult {
   hasMore: boolean;
 }
 
+export interface AuditChainCheckpoint {
+  version: 1;
+  seqMax: number;
+  totalEvents: number;
+  lastHash: string;
+  updatedAt: number;
+  hmac: string;
+}
+
+export type AuditChainVerifyReason =
+  | "ok"
+  | "prev_hash_mismatch"
+  | "event_hash_mismatch"
+  | "checkpoint_hmac_invalid"
+  | "checkpoint_table_wiped"
+  | "checkpoint_tail_truncated"
+  | "checkpoint_hash_mismatch";
+
 export interface AuditChainVerificationResult {
   valid: boolean;
   totalEvents: number;
   checkedEvents: number;
   brokenAtSeq: number | null;
-  reason: "ok" | "prev_hash_mismatch" | "event_hash_mismatch";
+  reason: AuditChainVerifyReason;
   lastHash: string;
-  hashMode: "sha256" | "hmac-sha256";
+  lastSeq: number;
+  hashMode: "hmac-sha256";
+  checkpointVerified: boolean;
+}
+
+export interface AuditExportResult {
+  content: string;
+  exportedCount: number;
+  totalCount: number;
+  truncated: boolean;
 }
 
 export interface AuditServiceOptions {
   /**
-   * Optional master key. When provided, `AuditService` derives the `"audit-v1"`
-   * HKDF subkey and computes keyed `HMAC-SHA256(auditKey, prevHash + "\n" + canonicalPayload)`
-   * chains (stopping offline chain forgery even if SQLite triggers are dropped).
-   * When omitted, standard unkeyed `SHA-256(prevHash + "\n" + canonicalPayload)` is used.
+   * Required 32-byte master key. `AuditService` derives the `"audit-v1"` HKDF
+   * subkey and computes keyed `HMAC-SHA256(auditKey, prevHash + "\n" + canonicalPayload)`
+   * chains (fail-closed — unkeyed SHA-256 chains are disallowed because an
+   * attacker with DB access could drop triggers and recompute the chain).
    */
-  masterKey?: Buffer;
+  masterKey: Buffer;
   /**
    * Optional live `SecretScrubber` (Layer A + Layer B) applied defensively to
    * `argsSummaryRedacted` before insertion so no plaintext secret is ever persisted.
    */
   scrubber?: SecretScrubber;
+  /**
+   * Optional path to an external `0600` HMAC-signed checkpoint file (e.g. inside
+   * `keyDir`) that anchors `seqMax`, `totalEvents`, and `lastHash` so tail-row
+   * truncation or full table wipes are detected by `verifyAuditChain()`.
+   */
+  checkpointPath?: string;
 }
 
 interface AuditEventRow {
@@ -158,8 +203,6 @@ interface AuditCanonicalFields {
 
 /**
  * Builds the deterministic JSON representation hashed into each link of the audit chain.
- * Every audited attribute is bound in fixed key order so any single-bit modification
- * to any column invalidates `event_hash` and all subsequent rows.
  */
 export function buildAuditCanonicalPayload(fields: AuditCanonicalFields): string {
   return JSON.stringify({
@@ -182,20 +225,42 @@ export function buildAuditCanonicalPayload(fields: AuditCanonicalFields): string
 }
 
 /**
- * Computes the chained audit hash:
- * - Standard mode: `SHA-256(prevHash + "\n" + canonicalPayload)`
- * - Keyed HMAC mode (with `audit-v1` subkey): `HMAC-SHA256(hmacKey, prevHash + "\n" + canonicalPayload)`
+ * Computes the keyed HMAC-SHA256 audit link hash using the `audit-v1` subkey:
+ * `HMAC-SHA256(hmacKey, prevHash + "\n" + canonicalPayload)`.
  */
 export function computeAuditEventHash(
   prevHash: string,
   canonicalPayload: string,
-  hmacKey?: Buffer
+  hmacKey: Buffer
 ): string {
-  const input = `${prevHash}\n${canonicalPayload}`;
-  if (hmacKey) {
-    return crypto.createHmac("sha256", hmacKey).update(input, "utf8").digest("hex");
+  if (!Buffer.isBuffer(hmacKey) || hmacKey.length !== 32) {
+    throw new AuditError(
+      "AUDIT_KEY_REQUIRED",
+      "computeAuditEventHash requires a 32-byte derived audit-v1 HMAC key."
+    );
   }
-  return crypto.createHash("sha256").update(input, "utf8").digest("hex");
+  return crypto
+    .createHmac("sha256", hmacKey)
+    .update(`${prevHash}\n${canonicalPayload}`, "utf8")
+    .digest("hex");
+}
+
+function computeCheckpointHmac(
+  checkpoint: Omit<AuditChainCheckpoint, "hmac">,
+  auditKey: Buffer
+): string {
+  const canonical = JSON.stringify({
+    version: checkpoint.version,
+    seqMax: checkpoint.seqMax,
+    totalEvents: checkpoint.totalEvents,
+    lastHash: checkpoint.lastHash,
+    updatedAt: checkpoint.updatedAt,
+  });
+  return crypto
+    .createHmac("sha256", auditKey)
+    .update(CHECKPOINT_HMAC_DOMAIN, "utf8")
+    .update(canonical, "utf8")
+    .digest("hex");
 }
 
 function timingSafeEqualHex(a: string, b: string): boolean {
@@ -244,15 +309,140 @@ function rowToRecord(row: AuditEventRow): AuditEventRecord {
   };
 }
 
+function writeCheckpointAtomic(
+  checkpointPath: string,
+  checkpoint: AuditChainCheckpoint
+): void {
+  const resolved = path.resolve(checkpointPath);
+  const dir = path.dirname(resolved);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+  try {
+    const existing = fs.lstatSync(resolved);
+    if (existing.isSymbolicLink()) {
+      throw new AuditError(
+        "AUDIT_CHECKPOINT_ERROR",
+        `Refusing to write audit checkpoint to symbolic link: "${resolved}".`
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const tmpPath = path.join(
+    dir,
+    `.audit-ckpt.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`
+  );
+  const createFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  let renamed = false;
+  try {
+    const fd = fs.openSync(tmpPath, createFlags, 0o600);
+    try {
+      enforcePosixModeAndOwner(tmpPath, 0o600, fd);
+      fs.writeSync(fd, JSON.stringify(checkpoint, null, 2), 0, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, resolved);
+    renamed = true;
+    enforcePosixModeAndOwner(resolved, 0o600);
+  } finally {
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+}
+
+function readCheckpointFile(checkpointPath: string): AuditChainCheckpoint | null {
+  const resolved = path.resolve(checkpointPath);
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_NONBLOCK ?? 0);
+
+  let fd: number;
+  try {
+    fd = fs.openSync(resolved, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      return null;
+    }
+    throw new AuditError(
+      "AUDIT_CHECKPOINT_ERROR",
+      `Failed to open audit checkpoint file "${resolved}": ${code ?? "error"}.`
+    );
+  }
+
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > 64 * 1024) {
+      throw new AuditError(
+        "AUDIT_CHECKPOINT_ERROR",
+        `Invalid audit checkpoint file "${resolved}".`
+      );
+    }
+    const buf = Buffer.alloc(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
+      if (n === 0) break;
+      offset += n;
+    }
+    const parsed = JSON.parse(buf.subarray(0, offset).toString("utf8")) as Partial<AuditChainCheckpoint>;
+    if (
+      parsed.version !== 1 ||
+      typeof parsed.seqMax !== "number" ||
+      typeof parsed.totalEvents !== "number" ||
+      typeof parsed.lastHash !== "string" ||
+      typeof parsed.updatedAt !== "number" ||
+      typeof parsed.hmac !== "string"
+    ) {
+      throw new AuditError(
+        "AUDIT_CHECKPOINT_ERROR",
+        "Audit checkpoint file has malformed schema."
+      );
+    }
+    return parsed as AuditChainCheckpoint;
+  } catch (err) {
+    if (err instanceof AuditError) {
+      throw err;
+    }
+    throw new AuditError(
+      "AUDIT_CHECKPOINT_ERROR",
+      "Failed to parse audit checkpoint file."
+    );
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Escapes a single CSV cell per RFC 4180 while neutralizing spreadsheet formula
- * injection (DDE/Excel/Calc/Sheets): any cell starting with `=`, `+`, `-`, `@`,
- * `\t`, or `\r` (including after leading spaces) is prefixed with `'`.
+ * injection (Excel/Calc/Sheets, including semicolon-delimited locales):
+ * - Any value starting with `=`, `+`, `-`, `@`, `\t`, or `\r` (including after
+ *   leading whitespace) is prefixed with `'`.
+ * - All string cells are wrapped in double quotes (with internal `"` doubled)
+ *   so regional delimiters such as `;` cannot split a string into a new cell.
  */
 export function escapeCsvCell(value: unknown): string {
   if (value === null || value === undefined) {
     return "";
   }
+
+  const isString = typeof value === "string";
   let text = String(value);
 
   const firstChar = text[0];
@@ -272,7 +462,7 @@ export function escapeCsvCell(value: unknown): string {
     text = `'${text}`;
   }
 
-  if (/[",\r\n]/.test(text)) {
+  if (isString || /[",;\t\r\n]/.test(text)) {
     return `"${text.replace(/"/g, '""')}"`;
   }
   return text;
@@ -300,18 +490,29 @@ const CSV_COLUMNS = [
 
 export class AuditService {
   private readonly database: SealdockDatabase;
-  private readonly auditKey: Buffer | undefined;
+  private readonly auditKey: Buffer;
   private readonly fallbackScrubber: SecretScrubber;
+  private readonly checkpointPath: string | undefined;
   private scrubber: SecretScrubber | undefined;
   private destroyed = false;
 
-  constructor(database: SealdockDatabase, options: AuditServiceOptions = {}) {
+  constructor(database: SealdockDatabase, options: AuditServiceOptions) {
+    if (!options || !Buffer.isBuffer(options.masterKey)) {
+      throw new AuditError(
+        "AUDIT_KEY_REQUIRED",
+        "AuditService requires a 32-byte masterKey (fail-closed; unkeyed SHA-256 chains are disallowed)."
+      );
+    }
+
     this.database = database;
-    this.auditKey = options.masterKey
-      ? deriveSubKey(options.masterKey, "audit-v1")
-      : undefined;
+    this.auditKey = deriveSubKey(options.masterKey, "audit-v1");
     this.scrubber = options.scrubber;
-    this.fallbackScrubber = new SecretScrubber();
+    this.fallbackScrubber = new SecretScrubber({
+      masterKey: options.masterKey,
+    });
+    this.checkpointPath = options.checkpointPath
+      ? path.resolve(options.checkpointPath)
+      : undefined;
   }
 
   private assertActive(): void {
@@ -330,18 +531,77 @@ export class AuditService {
 
   public destroy(): void {
     if (!this.destroyed) {
-      if (this.auditKey) {
-        this.auditKey.fill(0);
-      }
+      this.auditKey.fill(0);
       this.fallbackScrubber.destroy();
       this.destroyed = true;
     }
   }
 
   /**
-   * Appends a single tamper-evident hash-chained audit event inside an atomic
+   * Computes and signs an HMAC-authenticated checkpoint of the current ledger tip.
+   * Store or compare this checkpoint to detect tail-row truncation or full wipes.
+   */
+  public exportCheckpoint(): AuditChainCheckpoint {
+    this.assertActive();
+
+    const tip = this.database.sqlite
+      .prepare(
+        `SELECT seq, event_hash FROM audit_events ORDER BY seq DESC LIMIT 1`
+      )
+      .get() as { seq: number; event_hash: string } | undefined;
+
+    const countRow = this.database.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM audit_events`)
+      .get() as { cnt: number };
+
+    const unsigned: Omit<AuditChainCheckpoint, "hmac"> = {
+      version: 1,
+      seqMax: tip ? tip.seq : 0,
+      totalEvents: countRow.cnt,
+      lastHash: tip ? tip.event_hash : AUDIT_GENESIS_PREV_HASH,
+      updatedAt: Date.now(),
+    };
+
+    return {
+      ...unsigned,
+      hmac: computeCheckpointHmac(unsigned, this.auditKey),
+    };
+  }
+
+  /**
+   * Verifies the HMAC authenticity of an `AuditChainCheckpoint`.
+   */
+  public verifyCheckpointSignature(checkpoint: AuditChainCheckpoint): boolean {
+    this.assertActive();
+    if (
+      !checkpoint ||
+      checkpoint.version !== 1 ||
+      typeof checkpoint.seqMax !== "number" ||
+      typeof checkpoint.totalEvents !== "number" ||
+      typeof checkpoint.lastHash !== "string" ||
+      typeof checkpoint.updatedAt !== "number" ||
+      typeof checkpoint.hmac !== "string"
+    ) {
+      return false;
+    }
+    const expected = computeCheckpointHmac(
+      {
+        version: checkpoint.version,
+        seqMax: checkpoint.seqMax,
+        totalEvents: checkpoint.totalEvents,
+        lastHash: checkpoint.lastHash,
+        updatedAt: checkpoint.updatedAt,
+      },
+      this.auditKey
+    );
+    return timingSafeEqualHex(checkpoint.hmac, expected);
+  }
+
+  /**
+   * Appends a single tamper-evident HMAC-chained audit event inside an atomic
    * `BEGIN IMMEDIATE` SQLite transaction. Automatically scrubs any accidental
-   * secret material from `argsSummaryRedacted` before persistence.
+   * secret material from `argsSummaryRedacted` before persistence and updates
+   * the external HMAC checkpoint file when `checkpointPath` is configured.
    */
   public appendAuditEvent(input: AuditEventInput): AuditEventRecord {
     this.assertActive();
@@ -358,7 +618,6 @@ export class AuditService {
     const id = data.id ?? `aud_${crypto.randomBytes(12).toString("hex")}`;
     const ts = data.ts ?? Date.now();
 
-    // Defense-in-depth: scrub any raw secrets before writing to audit_events
     const activeScrubber = this.scrubber ?? this.fallbackScrubber;
     const scrubRes = activeScrubber.scrubText(data.argsSummaryRedacted);
     const argsSummaryRedacted = sanitizeDisplayText(scrubRes.value, {
@@ -380,6 +639,9 @@ export class AuditService {
     const selectLatestStmt = this.database.sqlite.prepare(
       `SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1`
     );
+    const countStmt = this.database.sqlite.prepare(
+      `SELECT COUNT(*) AS cnt FROM audit_events`
+    );
     const insertStmt = this.database.sqlite.prepare(
       `INSERT INTO audit_events (
         id, ts, agent_id, server_slug, tool_name, risk_level,
@@ -389,7 +651,10 @@ export class AuditService {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
-    const runTx = this.database.sqlite.transaction((): AuditEventRecord => {
+    const runTx = this.database.sqlite.transaction((): {
+      record: AuditEventRecord;
+      totalEvents: number;
+    } => {
       const latest = selectLatestStmt.get() as
         | { event_hash: string }
         | undefined;
@@ -437,46 +702,85 @@ export class AuditService {
         eventHash
       );
 
+      const countRow = countStmt.get() as { cnt: number };
+
       return {
-        seq: Number(info.lastInsertRowid),
-        id,
-        ts,
-        agentId: data.agentId,
-        serverSlug: data.serverSlug,
-        toolName: data.toolName,
-        riskLevel: data.riskLevel,
-        argsSummaryRedacted,
-        decision: data.decision,
-        approvalId,
-        decidedChannel,
-        latencyMs: data.latencyMs,
-        upstreamStatus: data.upstreamStatus,
-        leakGuardCount,
-        leakGuardLabels,
-        prevHash,
-        eventHash,
+        totalEvents: countRow.cnt,
+        record: {
+          seq: Number(info.lastInsertRowid),
+          id,
+          ts,
+          agentId: data.agentId,
+          serverSlug: data.serverSlug,
+          toolName: data.toolName,
+          riskLevel: data.riskLevel,
+          argsSummaryRedacted,
+          decision: data.decision,
+          approvalId,
+          decidedChannel,
+          latencyMs: data.latencyMs,
+          upstreamStatus: data.upstreamStatus,
+          leakGuardCount,
+          leakGuardLabels,
+          prevHash,
+          eventHash,
+        },
       };
     });
 
-    // BEGIN IMMEDIATE serializes concurrent writers before reading latest event_hash
-    return runTx.immediate();
+    const { record, totalEvents } = runTx.immediate();
+
+    if (this.checkpointPath) {
+      const unsigned: Omit<AuditChainCheckpoint, "hmac"> = {
+        version: 1,
+        seqMax: record.seq,
+        totalEvents,
+        lastHash: record.eventHash,
+        updatedAt: Date.now(),
+      };
+      writeCheckpointAtomic(this.checkpointPath, {
+        ...unsigned,
+        hmac: computeCheckpointHmac(unsigned, this.auditKey),
+      });
+    }
+
+    return record;
   }
 
   /**
    * Walks the entire `audit_events` ledger in ascending `seq` order and verifies
-   * every `prev_hash` link and recomputed `event_hash`. Reports the exact first
-   * broken sequence number (`brokenAtSeq`) if tampering or row deletion occurred.
+   * every `prev_hash` link and recomputed HMAC `event_hash`. When an explicit
+   * `expectedCheckpoint` is supplied — or `checkpointPath` was configured —
+   * also authenticates the checkpoint HMAC and verifies no tail rows were
+   * truncated and the table was not wiped.
    */
-  public verifyAuditChain(): AuditChainVerificationResult {
+  public verifyAuditChain(
+    expectedCheckpoint?: AuditChainCheckpoint
+  ): AuditChainVerificationResult {
     this.assertActive();
 
     const countRow = this.database.sqlite
       .prepare(`SELECT COUNT(*) AS cnt FROM audit_events`)
       .get() as { cnt: number };
     const totalEvents = countRow.cnt;
-    const hashMode: "sha256" | "hmac-sha256" = this.auditKey
-      ? "hmac-sha256"
-      : "sha256";
+
+    const anchorCheckpoint =
+      expectedCheckpoint ??
+      (this.checkpointPath ? readCheckpointFile(this.checkpointPath) : null);
+
+    if (anchorCheckpoint && !this.verifyCheckpointSignature(anchorCheckpoint)) {
+      return {
+        valid: false,
+        totalEvents,
+        checkedEvents: 0,
+        brokenAtSeq: 1,
+        reason: "checkpoint_hmac_invalid",
+        lastHash: AUDIT_GENESIS_PREV_HASH,
+        lastSeq: 0,
+        hashMode: "hmac-sha256",
+        checkpointVerified: false,
+      };
+    }
 
     const stmt = this.database.sqlite.prepare(
       `SELECT seq, id, ts, agent_id, server_slug, tool_name, risk_level,
@@ -489,6 +793,7 @@ export class AuditService {
 
     let expectedPrevHash = AUDIT_GENESIS_PREV_HASH;
     let checkedEvents = 0;
+    let lastSeq = 0;
 
     for (const rawRow of stmt.iterate()) {
       const row = rawRow as AuditEventRow;
@@ -502,7 +807,9 @@ export class AuditService {
           brokenAtSeq: row.seq,
           reason: "prev_hash_mismatch",
           lastHash: expectedPrevHash,
-          hashMode,
+          lastSeq,
+          hashMode: "hmac-sha256",
+          checkpointVerified: false,
         };
       }
 
@@ -537,11 +844,64 @@ export class AuditService {
           brokenAtSeq: row.seq,
           reason: "event_hash_mismatch",
           lastHash: expectedPrevHash,
-          hashMode,
+          lastSeq,
+          hashMode: "hmac-sha256",
+          checkpointVerified: false,
         };
       }
 
       expectedPrevHash = row.event_hash;
+      lastSeq = row.seq;
+    }
+
+    if (anchorCheckpoint) {
+      if (totalEvents === 0 && anchorCheckpoint.totalEvents > 0) {
+        return {
+          valid: false,
+          totalEvents,
+          checkedEvents,
+          brokenAtSeq: 1,
+          reason: "checkpoint_table_wiped",
+          lastHash: expectedPrevHash,
+          lastSeq,
+          hashMode: "hmac-sha256",
+          checkpointVerified: false,
+        };
+      }
+
+      if (
+        lastSeq < anchorCheckpoint.seqMax ||
+        totalEvents < anchorCheckpoint.totalEvents
+      ) {
+        return {
+          valid: false,
+          totalEvents,
+          checkedEvents,
+          brokenAtSeq: lastSeq + 1,
+          reason: "checkpoint_tail_truncated",
+          lastHash: expectedPrevHash,
+          lastSeq,
+          hashMode: "hmac-sha256",
+          checkpointVerified: false,
+        };
+      }
+
+      if (
+        lastSeq === anchorCheckpoint.seqMax &&
+        !timingSafeEqualHex(expectedPrevHash, anchorCheckpoint.lastHash)
+      ) {
+        return {
+          valid: false,
+          totalEvents,
+          checkedEvents,
+          brokenAtSeq: lastSeq,
+          reason: "checkpoint_hash_mismatch",
+          lastHash: expectedPrevHash,
+          lastSeq,
+          hashMode: "hmac-sha256",
+          checkpointVerified: false,
+        };
+      }
     }
 
     return {
@@ -551,7 +911,9 @@ export class AuditService {
       brokenAtSeq: null,
       reason: "ok",
       lastHash: expectedPrevHash,
-      hashMode,
+      lastSeq,
+      hashMode: "hmac-sha256",
+      checkpointVerified: anchorCheckpoint !== null,
     };
   }
 
@@ -645,12 +1007,15 @@ export class AuditService {
   }
 
   /**
-   * Exports filtered audit events as formatted JSON or formula-injection-safe CSV.
+   * Exports filtered audit events with full pagination (no silent 1000-row
+   * truncation) and returns explicit export metadata (`exportedCount`,
+   * `totalCount`, `truncated`).
    */
-  public exportAuditEvents(
+  public exportAuditEventsWithMeta(
     filters: AuditQueryFilters | undefined,
-    format: "json" | "csv"
-  ): string {
+    format: "json" | "csv",
+    options: { maxExportRows?: number } = {}
+  ): AuditExportResult {
     this.assertActive();
     if (format !== "json" && format !== "csv") {
       throw new AuditError(
@@ -659,19 +1024,52 @@ export class AuditService {
       );
     }
 
-    const result = this.queryAuditEvents({
-      ...(filters ?? {}),
-      limit: filters?.limit ?? MAX_AUDIT_QUERY_LIMIT,
-      offset: filters?.offset ?? 0,
-      order: filters?.order ?? "asc",
-    });
+    const maxRows = Math.max(
+      1,
+      Math.min(
+        MAX_AUDIT_QUERY_OFFSET,
+        options.maxExportRows ?? DEFAULT_MAX_EXPORT_ROWS
+      )
+    );
+    const startOffset = filters?.offset ?? 0;
+    const explicitLimit = filters?.limit;
+    const targetLimit = explicitLimit ?? maxRows;
+
+    const allEvents: AuditEventRecord[] = [];
+    let totalCount = 0;
+    let currentOffset = startOffset;
+
+    while (allEvents.length < targetLimit) {
+      const remaining = targetLimit - allEvents.length;
+      const pageLimit = Math.min(MAX_AUDIT_QUERY_LIMIT, remaining);
+      const page = this.queryAuditEvents({
+        ...(filters ?? {}),
+        limit: pageLimit,
+        offset: currentOffset,
+        order: filters?.order ?? "asc",
+      });
+
+      totalCount = page.total;
+      allEvents.push(...page.events);
+      if (!page.hasMore || page.events.length === 0) {
+        break;
+      }
+      currentOffset += page.events.length;
+    }
+
+    const truncated = startOffset + allEvents.length < totalCount;
 
     if (format === "json") {
-      return JSON.stringify(result.events, null, 2);
+      return {
+        content: JSON.stringify(allEvents, null, 2),
+        exportedCount: allEvents.length,
+        totalCount,
+        truncated,
+      };
     }
 
     const lines: string[] = [CSV_COLUMNS.join(",")];
-    for (const ev of result.events) {
+    for (const ev of allEvents) {
       const cells = [
         ev.seq,
         ev.id,
@@ -694,6 +1092,22 @@ export class AuditService {
       lines.push(cells.map((cell) => escapeCsvCell(cell)).join(","));
     }
 
-    return lines.join("\n");
+    return {
+      content: lines.join("\n"),
+      exportedCount: allEvents.length,
+      totalCount,
+      truncated,
+    };
+  }
+
+  /**
+   * Exports all matching audit events as formatted JSON or formula-injection-safe CSV
+   * (paginating internally rather than silently stopping at 1000 rows).
+   */
+  public exportAuditEvents(
+    filters: AuditQueryFilters | undefined,
+    format: "json" | "csv"
+  ): string {
+    return this.exportAuditEventsWithMeta(filters, format).content;
   }
 }

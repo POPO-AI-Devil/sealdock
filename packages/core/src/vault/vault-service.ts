@@ -13,11 +13,44 @@ export const VAULT_AAD_PREFIX = "sealdock:v1:secret:";
 export const MAX_SECRET_VALUE_LENGTH = 65_536;
 export const MAX_SCOPED_SERVERS = 256;
 
+const INTERNAL_SECRET_ID_RE = /^sec_[0-9a-f]{24}$/;
 const PROTOTYPE_POLLUTION_KEYS = new Set([
   "__proto__",
   "constructor",
   "prototype",
 ]);
+
+const KNOWN_PUBLIC_TOKEN_PREFIXES = [
+  "github_pat_",
+  "sk-ant-api03-",
+  "sk-ant-",
+  "sk-proj-",
+  "sk-svcacct-",
+  "sk-admin-",
+  "sk_live_",
+  "rk_live_",
+  "whsec_",
+  "dop_v1_",
+  "lin_api_",
+  "glpat-",
+  "ghp_",
+  "gho_",
+  "ghu_",
+  "ghs_",
+  "ghr_",
+  "xoxb-",
+  "xoxp-",
+  "xoxa-",
+  "xoxr-",
+  "xoxs-",
+  "AIza",
+  "AKIA",
+  "ASIA",
+  "npm_",
+  "sbp_",
+  "sk-",
+  "hf_",
+] as const;
 
 export type VaultErrorCode =
   | "VAULT_VALIDATION_ERROR"
@@ -45,6 +78,10 @@ export const SecretNameSchema = z
   .regex(
     /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/,
     "Secret name must start with an alphanumeric character and contain only [A-Za-z0-9._:-]"
+  )
+  .refine(
+    (name) => !INTERNAL_SECRET_ID_RE.test(name),
+    "Secret name must not match internal secret ID format (sec_<24hex>)"
   );
 
 export const SecretValueSchema = z
@@ -145,12 +182,30 @@ export function buildVaultSecretAad(id: string, name: string): string {
 }
 
 /**
- * Computes a deterministic, non-reversible 32-hex-char (128-bit) fingerprint of a secret.
- * Safe to store in vault metadata, scrubber findings, and audit metrics.
+ * Derives the domain-separated HMAC subkey (`audit-v1`) used for keyed secret
+ * fingerprints shared between `VaultService` and `SecretScrubber`.
  */
-export function computeSecretFingerprint(plaintext: string): string {
+export function deriveFingerprintKey(masterKey: Buffer): Buffer {
+  return deriveSubKey(masterKey, "audit-v1");
+}
+
+/**
+ * Computes a keyed, non-reversible 32-hex-char (128-bit) HMAC-SHA256 fingerprint
+ * of a secret using the derived `audit-v1` subkey so short/low-entropy secrets
+ * cannot be reversed via offline dictionary attacks.
+ */
+export function computeSecretFingerprint(
+  plaintext: string,
+  fingerprintKey: Buffer
+): string {
+  if (!Buffer.isBuffer(fingerprintKey) || fingerprintKey.length !== 32) {
+    throw new VaultError(
+      "VAULT_VALIDATION_ERROR",
+      "computeSecretFingerprint requires a 32-byte derived HMAC key (deriveFingerprintKey(masterKey))."
+    );
+  }
   return crypto
-    .createHash("sha256")
+    .createHmac("sha256", fingerprintKey)
     .update("sealdock:v1:fingerprint:", "utf8")
     .update(plaintext, "utf8")
     .digest("hex")
@@ -158,8 +213,11 @@ export function computeSecretFingerprint(plaintext: string): string {
 }
 
 /**
- * Produces a non-sensitive masked preview of a secret value for UI/CLI display.
- * Short secrets (<= 8 chars) are fully masked so no characters leak.
+ * Produces a tightly bounded, non-sensitive masked preview of a secret value:
+ * - length <= 8: fully masked (`••••`)
+ * - 9 <= length < 20: known protocol prefix (with >= 8 remaining body chars) OR at most 2+2 chars
+ * - 20 <= length < 32: known protocol prefix OR at most 4 prefix chars, NO suffix revealed
+ * - length >= 32: known protocol prefix (or 4 prefix chars) + `••••` + last 4 chars
  */
 export function maskSecretPreview(plaintext: string): string {
   const sanitized = sanitizeDisplayText(plaintext, {
@@ -167,13 +225,34 @@ export function maskSecretPreview(plaintext: string): string {
     preserveNewlines: false,
   }).text;
 
-  if (sanitized.length <= 8) {
+  const len = sanitized.length;
+  if (len <= 8) {
     return "••••";
   }
-  if (sanitized.length <= 12) {
+
+  const matchedPrefix = KNOWN_PUBLIC_TOKEN_PREFIXES.find((prefix) =>
+    sanitized.startsWith(prefix)
+  );
+
+  if (len < 20) {
+    if (matchedPrefix && len - matchedPrefix.length >= 8) {
+      return `${matchedPrefix}••••`;
+    }
     return `${sanitized.slice(0, 2)}••••${sanitized.slice(-2)}`;
   }
-  return `${sanitized.slice(0, 4)}••••${sanitized.slice(-4)}`;
+
+  if (len < 32) {
+    if (matchedPrefix && len - matchedPrefix.length >= 10) {
+      return `${matchedPrefix}••••`;
+    }
+    return `${sanitized.slice(0, 4)}••••`;
+  }
+
+  const head =
+    matchedPrefix && len - matchedPrefix.length >= 16
+      ? matchedPrefix
+      : sanitized.slice(0, 4);
+  return `${head}••••${sanitized.slice(-4)}`;
 }
 
 function normalizeScopedServerIds(ids: readonly string[]): string[] {
@@ -228,28 +307,31 @@ function isUniqueConstraintError(err: unknown): boolean {
 export class VaultService {
   private readonly database: SealdockDatabase;
   private readonly vaultKey: Buffer;
+  private readonly fingerprintKey: Buffer;
   private destroyed = false;
 
   constructor(database: SealdockDatabase, masterKey: Buffer) {
     this.database = database;
     this.vaultKey = deriveSubKey(masterKey, "vault-v1");
+    this.fingerprintKey = deriveFingerprintKey(masterKey);
   }
 
   private assertActive(): void {
     if (this.destroyed) {
       throw new VaultError(
         "VAULT_DESTROYED",
-        "VaultService instance has been destroyed and its derived key zeroized."
+        "VaultService instance has been destroyed and its derived keys zeroized."
       );
     }
   }
 
   /**
-   * Zeroizes the derived in-memory vault subkey.
+   * Zeroizes the derived in-memory vault encryption and HMAC fingerprint subkeys.
    */
   public destroy(): void {
     if (!this.destroyed) {
       this.vaultKey.fill(0);
+      this.fingerprintKey.fill(0);
       this.destroyed = true;
     }
   }
@@ -280,7 +362,7 @@ export class VaultService {
     const now = Date.now();
     const aad = buildVaultSecretAad(id, name);
     const cipherEnvelope = encryptEnvelope(value, this.vaultKey, aad);
-    const keyFingerprint = computeSecretFingerprint(value);
+    const keyFingerprint = computeSecretFingerprint(value, this.fingerprintKey);
     const previewMasked = maskSecretPreview(value);
     const scopedJson = JSON.stringify(scopedServerIds);
 
@@ -350,6 +432,7 @@ export class VaultService {
 
   /**
    * Fetches non-sensitive metadata for a single secret by ID or name.
+   * Because secret names cannot match `^sec_[0-9a-f]{24}$`, lookup is unambiguous.
    */
   public getSecretSummary(idOrName: string): VaultSecretSummary | null {
     this.assertActive();
@@ -357,22 +440,29 @@ export class VaultService {
     if (!trimmed) {
       return null;
     }
-    const row = this.database.sqlite
-      .prepare(
-        `SELECT id, name, key_fingerprint, preview_masked, source_hint,
+    const query = INTERNAL_SECRET_ID_RE.test(trimmed)
+      ? `SELECT id, name, key_fingerprint, preview_masked, source_hint,
                 scoped_server_ids, rotated_at, created_at
            FROM vault_secrets
-          WHERE id = ? OR name = ?
+          WHERE id = ?
           LIMIT 1`
-      )
-      .get(trimmed, trimmed) as VaultSecretMetadataRow | undefined;
+      : `SELECT id, name, key_fingerprint, preview_masked, source_hint,
+                scoped_server_ids, rotated_at, created_at
+           FROM vault_secrets
+          WHERE name = ?
+          LIMIT 1`;
+
+    const row = this.database.sqlite
+      .prepare(query)
+      .get(trimmed) as VaultSecretMetadataRow | undefined;
 
     return row ? rowToSummary(row) : null;
   }
 
   /**
-   * Rotates a secret's plaintext value with a fresh random IV while keeping
-   * its ID, name, AAD binding, and server scopes intact.
+   * Atomically rotates a secret's plaintext value inside a `BEGIN IMMEDIATE`
+   * transaction with a fresh random IV while keeping its ID, name, AAD binding,
+   * and server scopes intact.
    */
   public rotateSecret(id: string, newValue: string): VaultSecretSummary {
     this.assertActive();
@@ -389,53 +479,71 @@ export class VaultService {
       );
     }
 
-    const row = this.database.sqlite
-      .prepare(
-        `SELECT id, name, key_fingerprint, preview_masked, source_hint,
-                scoped_server_ids, rotated_at, created_at
-           FROM vault_secrets
-          WHERE id = ?`
-      )
-      .get(trimmedId) as VaultSecretMetadataRow | undefined;
+    const selectStmt = this.database.sqlite.prepare(
+      `SELECT id, name, key_fingerprint, preview_masked, source_hint,
+              scoped_server_ids, rotated_at, created_at
+         FROM vault_secrets
+        WHERE id = ?`
+    );
+    const updateStmt = this.database.sqlite.prepare(
+      `UPDATE vault_secrets
+          SET cipher_envelope = ?,
+              key_fingerprint = ?,
+              preview_masked = ?,
+              rotated_at = ?
+        WHERE id = ?`
+    );
 
-    if (!row) {
-      throw new VaultError(
-        "VAULT_SECRET_NOT_FOUND",
-        `Vault secret "${trimmedId}" not found.`
+    const runTx = this.database.sqlite.transaction((): VaultSecretSummary => {
+      const row = selectStmt.get(trimmedId) as VaultSecretMetadataRow | undefined;
+      if (!row) {
+        throw new VaultError(
+          "VAULT_SECRET_NOT_FOUND",
+          `Vault secret "${trimmedId}" not found.`
+        );
+      }
+
+      const now = Date.now();
+      const aad = buildVaultSecretAad(row.id, row.name);
+      const cipherEnvelope = encryptEnvelope(parsedVal.data, this.vaultKey, aad);
+      const keyFingerprint = computeSecretFingerprint(
+        parsedVal.data,
+        this.fingerprintKey
       );
-    }
+      const previewMasked = maskSecretPreview(parsedVal.data);
 
-    const now = Date.now();
-    const aad = buildVaultSecretAad(row.id, row.name);
-    const cipherEnvelope = encryptEnvelope(parsedVal.data, this.vaultKey, aad);
-    const keyFingerprint = computeSecretFingerprint(parsedVal.data);
-    const previewMasked = maskSecretPreview(parsedVal.data);
+      const result = updateStmt.run(
+        cipherEnvelope,
+        keyFingerprint,
+        previewMasked,
+        now,
+        row.id
+      );
+      if (result.changes !== 1) {
+        throw new VaultError(
+          "VAULT_SECRET_NOT_FOUND",
+          `Vault secret "${trimmedId}" was removed concurrently during rotation.`
+        );
+      }
 
-    this.database.sqlite
-      .prepare(
-        `UPDATE vault_secrets
-            SET cipher_envelope = ?,
-                key_fingerprint = ?,
-                preview_masked = ?,
-                rotated_at = ?
-          WHERE id = ?`
-      )
-      .run(cipherEnvelope, keyFingerprint, previewMasked, now, row.id);
+      return {
+        id: row.id,
+        name: row.name,
+        keyFingerprint,
+        previewMasked,
+        sourceHint: row.source_hint,
+        scopedServerIds: parseScopedServerIds(row.scoped_server_ids),
+        rotatedAt: now,
+        createdAt: row.created_at,
+      };
+    });
 
-    return {
-      id: row.id,
-      name: row.name,
-      keyFingerprint,
-      previewMasked,
-      sourceHint: row.source_hint,
-      scopedServerIds: parseScopedServerIds(row.scoped_server_ids),
-      rotatedAt: now,
-      createdAt: row.created_at,
-    };
+    return runTx.immediate();
   }
 
   /**
-   * Updates the list of MCP server IDs authorized to resolve this secret.
+   * Atomically updates the list of MCP server IDs authorized to resolve this secret
+   * inside a `BEGIN IMMEDIATE` transaction.
    */
   public updateSecretScopes(
     id: string,
@@ -458,36 +566,46 @@ export class VaultService {
     const normalized = normalizeScopedServerIds(parsedScopes.data);
     const scopedJson = JSON.stringify(normalized);
 
-    const row = this.database.sqlite
-      .prepare(
-        `SELECT id, name, key_fingerprint, preview_masked, source_hint,
-                scoped_server_ids, rotated_at, created_at
-           FROM vault_secrets
-          WHERE id = ?`
-      )
-      .get(trimmedId) as VaultSecretMetadataRow | undefined;
+    const selectStmt = this.database.sqlite.prepare(
+      `SELECT id, name, key_fingerprint, preview_masked, source_hint,
+              scoped_server_ids, rotated_at, created_at
+         FROM vault_secrets
+        WHERE id = ?`
+    );
+    const updateStmt = this.database.sqlite.prepare(
+      `UPDATE vault_secrets SET scoped_server_ids = ? WHERE id = ?`
+    );
 
-    if (!row) {
-      throw new VaultError(
-        "VAULT_SECRET_NOT_FOUND",
-        `Vault secret "${trimmedId}" not found.`
-      );
-    }
+    const runTx = this.database.sqlite.transaction((): VaultSecretSummary => {
+      const row = selectStmt.get(trimmedId) as VaultSecretMetadataRow | undefined;
+      if (!row) {
+        throw new VaultError(
+          "VAULT_SECRET_NOT_FOUND",
+          `Vault secret "${trimmedId}" not found.`
+        );
+      }
 
-    this.database.sqlite
-      .prepare(`UPDATE vault_secrets SET scoped_server_ids = ? WHERE id = ?`)
-      .run(scopedJson, row.id);
+      const result = updateStmt.run(scopedJson, row.id);
+      if (result.changes !== 1) {
+        throw new VaultError(
+          "VAULT_SECRET_NOT_FOUND",
+          `Vault secret "${trimmedId}" was removed concurrently during scope update.`
+        );
+      }
 
-    return {
-      id: row.id,
-      name: row.name,
-      keyFingerprint: row.key_fingerprint,
-      previewMasked: row.preview_masked,
-      sourceHint: row.source_hint,
-      scopedServerIds: normalized,
-      rotatedAt: row.rotated_at,
-      createdAt: row.created_at,
-    };
+      return {
+        id: row.id,
+        name: row.name,
+        keyFingerprint: row.key_fingerprint,
+        previewMasked: row.preview_masked,
+        sourceHint: row.source_hint,
+        scopedServerIds: normalized,
+        rotatedAt: row.rotated_at,
+        createdAt: row.created_at,
+      };
+    });
+
+    return runTx.immediate();
   }
 
   /**

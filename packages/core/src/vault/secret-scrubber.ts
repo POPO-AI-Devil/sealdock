@@ -1,15 +1,52 @@
+import crypto from "node:crypto";
 import type { SecretScrubFinding, SecretScrubResult } from "../types.js";
-import { computeSecretFingerprint } from "./vault-service.js";
+import {
+  computeSecretFingerprint,
+  deriveFingerprintKey,
+} from "./vault-service.js";
 
 export const MIN_VAULT_SCRUB_LENGTH = 8;
 export const MAX_SCRUB_DEPTH = 32;
 
 const SAFE_LABEL_CHAR_RE = /[^A-Za-z0-9._:-]/g;
+const STREAM_LAYER_B_MIN_HOLDBACK = 160;
+const STREAM_MAX_UNCLOSED_PEM_BUFFER = 64 * 1024;
+
+export type ScrubberErrorCode = "SCRUBBER_DESTROYED";
+
+export class ScrubberError extends Error {
+  public readonly code: ScrubberErrorCode;
+
+  constructor(code: ScrubberErrorCode, message: string) {
+    super(message);
+    this.name = "ScrubberError";
+    this.code = code;
+  }
+}
 
 export interface ScrubberVaultEntry {
   name: string;
   value: string;
   fingerprint?: string;
+}
+
+export interface SecretScrubberOptions {
+  /**
+   * Master key used to derive the shared `audit-v1` HMAC subkey for keyed
+   * secret fingerprints (matching `VaultService`). When omitted (e.g. stateless
+   * pattern-only scanning), an ephemeral per-instance random 32-byte HMAC key
+   * is generated so fingerprints are never unkeyed SHA-256 digests.
+   */
+  masterKey?: Buffer;
+  initialEntries?: ReadonlyArray<ScrubberVaultEntry>;
+}
+
+export interface ScrubberRebuildResult {
+  indexedPatternCount: number;
+  skippedShortSecrets: {
+    count: number;
+    names: string[];
+  };
 }
 
 export interface ScrubOutcome<T = unknown> extends SecretScrubResult<T> {
@@ -22,6 +59,11 @@ export interface ScrubOptions {
   maxDepth?: number;
 }
 
+export interface StreamScrubber {
+  push(chunk: string): ScrubOutcome<string>;
+  flush(): ScrubOutcome<string>;
+}
+
 interface RawMatchSpan {
   start: number;
   end: number;
@@ -29,7 +71,14 @@ interface RawMatchSpan {
   replacement: string;
   source: "vault_exact" | "vault_encoded" | "pattern";
   fingerprint: string;
-  priority: number; // higher wins on equal span
+  priority: number; // higher wins on equal/merged span
+}
+
+interface MergedSpanGroup {
+  start: number;
+  end: number;
+  primary: RawMatchSpan;
+  members: RawMatchSpan[];
 }
 
 interface AcPatternMeta {
@@ -49,12 +98,16 @@ interface AcNode {
 
 /**
  * Linear-time O(N + M + K) Aho-Corasick multi-pattern string matcher operating on
- * UTF-16 code units with explicit zeroization/cleanup on `destroy()`.
+ * UTF-16 code units.
+ *
+ * Note on memory lifecycle: `destroy()` releases all trie transitions, failure
+ * links, and pattern metadata references immediately so they become unreachable;
+ * JavaScript strings themselves remain subject to V8 garbage collection.
  */
 class AhoCorasickMatcher {
   private nodes: AcNode[] = [{ transitions: new Map(), fail: 0, outputs: [] }];
   private patterns: AcPatternMeta[] = [];
-  private secretBuffers: Buffer[] = [];
+  private maxLen = 0;
   private built = false;
 
   public addPattern(
@@ -64,8 +117,6 @@ class AhoCorasickMatcher {
     if (pattern.length === 0) {
       return;
     }
-    // Keep a Buffer snapshot for explicit memory zeroization tracking on destroy()
-    this.secretBuffers.push(Buffer.from(pattern, "utf8"));
 
     let state = 0;
     for (let i = 0; i < pattern.length; i++) {
@@ -85,6 +136,9 @@ class AhoCorasickMatcher {
       ...meta,
       length: pattern.length,
     });
+    if (pattern.length > this.maxLen) {
+      this.maxLen = pattern.length;
+    }
     this.nodes[state]!.outputs.push(patternIndex);
     this.built = false;
   }
@@ -130,6 +184,10 @@ class AhoCorasickMatcher {
     return this.patterns.length;
   }
 
+  public get maxPatternLength(): number {
+    return this.maxLen;
+  }
+
   public search(text: string): RawMatchSpan[] {
     if (!this.built || this.patterns.length === 0 || text.length === 0) {
       return [];
@@ -168,11 +226,6 @@ class AhoCorasickMatcher {
   }
 
   public destroy(): void {
-    for (const buf of this.secretBuffers) {
-      buf.fill(0);
-    }
-    this.secretBuffers.length = 0;
-
     for (const node of this.nodes) {
       node.transitions.clear();
       node.outputs.length = 0;
@@ -180,6 +233,7 @@ class AhoCorasickMatcher {
     }
     this.nodes = [{ transitions: new Map(), fail: 0, outputs: [] }];
     this.patterns.length = 0;
+    this.maxLen = 0;
     this.built = false;
   }
 }
@@ -191,10 +245,9 @@ export interface SecretPatternRule {
 }
 
 /**
- * Layer B: 35+ high-confidence, strictly linear-time secret detection patterns.
- * Every regex uses bounded quantifiers or disjoint character classes to prevent
- * catastrophic backtracking (ReDoS). PEM private keys are scanned via a dedicated
- * O(N) indexOf scanner to guarantee zero backtracking even on adversarial input.
+ * Layer B: 41 high-confidence, strictly linear-time secret detection patterns
+ * (plus a dedicated O(N) PEM private key block scanner). Every regex uses
+ * bounded quantifiers or disjoint character classes to prevent ReDoS.
  */
 export const HIGH_CONFIDENCE_SECRET_PATTERNS: readonly SecretPatternRule[] = [
   // GitHub tokens (6)
@@ -367,12 +420,16 @@ const PEM_END_MARKERS: Record<(typeof PEM_BEGIN_MARKERS)[number], string> = {
     "-----END PGP PRIVATE KEY BLOCK-----",
 };
 
-const MAX_PEM_BLOCK_LENGTH = 16_384;
-
 /**
- * Strictly O(N) PEM private key block scanner (immune to regex backtracking).
+ * Strictly O(N) fail-closed PEM private key block scanner:
+ * - Caches `endPos` so `indexOf(endMarker)` advances monotonically (never O(N^2)).
+ * - Redacts blocks of ANY length (including > 16 KiB PGP private key blocks).
+ * - Redacts truncated/unclosed PEM blocks from `BEGIN` to the end of text (fail-closed).
  */
-function findPemPrivateKeySpans(text: string): RawMatchSpan[] {
+function findPemPrivateKeySpans(
+  text: string,
+  fingerprintKey: Buffer
+): RawMatchSpan[] {
   if (!text.includes("-----BEGIN ")) {
     return [];
   }
@@ -381,33 +438,38 @@ function findPemPrivateKeySpans(text: string): RawMatchSpan[] {
   for (const beginMarker of PEM_BEGIN_MARKERS) {
     const endMarker = PEM_END_MARKERS[beginMarker];
     let cursor = 0;
+    let cachedEndPos = -1;
+    let noMoreEnd = false;
 
     while (cursor < text.length) {
       const start = text.indexOf(beginMarker, cursor);
       if (start === -1) {
         break;
       }
+
       const searchFrom = start + beginMarker.length;
-      const endPos = text.indexOf(endMarker, searchFrom);
-      if (endPos === -1) {
-        // No matching END marker exists anywhere later in text -> stop immediately (O(N))
-        break;
+      if (!noMoreEnd && cachedEndPos < searchFrom) {
+        cachedEndPos = text.indexOf(endMarker, searchFrom);
+        if (cachedEndPos === -1) {
+          noMoreEnd = true;
+        }
       }
-      const end = endPos + endMarker.length;
-      if (end - start <= MAX_PEM_BLOCK_LENGTH) {
-        const matched = text.slice(start, end);
-        spans.push({
-          start,
-          end,
-          label: "PATTERN_PEM_PRIVATE_KEY",
-          replacement: "[REDACTED:PATTERN_PEM_PRIVATE_KEY]",
-          source: "pattern",
-          fingerprint: computeSecretFingerprint(matched),
-          priority: 2,
-        });
-        cursor = end;
-      } else {
-        cursor = searchFrom;
+
+      const end = noMoreEnd ? text.length : cachedEndPos + endMarker.length;
+      const matched = text.slice(start, end);
+      spans.push({
+        start,
+        end,
+        label: "PATTERN_PEM_PRIVATE_KEY",
+        replacement: "[REDACTED:PATTERN_PEM_PRIVATE_KEY]",
+        source: "pattern",
+        fingerprint: computeSecretFingerprint(matched, fingerprintKey),
+        priority: 15,
+      });
+
+      cursor = end;
+      if (noMoreEnd) {
+        break;
       }
     }
   }
@@ -420,41 +482,118 @@ function sanitizeLabel(raw: string): string {
   return cleaned.length > 0 ? cleaned : "SECRET";
 }
 
+function encodeRfc3986Strict(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+}
+
+function jsonEscapeAsciiOnly(jsonEscaped: string): string {
+  let out = "";
+  let changed = false;
+  for (let i = 0; i < jsonEscaped.length; i++) {
+    const code = jsonEscaped.charCodeAt(i);
+    if (code > 0x7f) {
+      out += `\\u${code.toString(16).padStart(4, "0")}`;
+      changed = true;
+    } else {
+      out += jsonEscaped[i]!;
+    }
+  }
+  return changed ? out : jsonEscaped;
+}
+
+/**
+ * Equal-length normalization of `%[0-9a-fA-F]{2}` sequences to uppercase hex
+ * (`%2f` -> `%2F`) so mixed-case URL encodings match uppercase Layer A variants
+ * without shifting UTF-16 character indices.
+ */
+function normalizePercentHexUpper(text: string): string {
+  if (!text.includes("%")) {
+    return text;
+  }
+  return text.replace(/%[0-9a-fA-F]{2}/g, (match) => match.toUpperCase());
+}
+
+/**
+ * Generates Layer A encoded variants for a secret:
+ * - Full Base64 (padded & unpadded) & Base64URL
+ * - 3 byte-alignment offsets (k = 0, 1, 2) stable inner cores for both Base64
+ *   and Base64URL (catches `Basic user:secret`, `b64(secret+"X")`, `b64(JSON)`,
+ *   and JWT payload claims)
+ * - Standard URL encoding, RFC 3986 strict (`!'()*`), form-urlencoded (`+`)
+ * - JSON escaped, PHP `\/` slash-escaped, Python `ensure_ascii` `\uXXXX`, and
+ *   double JSON escaped
+ */
 function generateEncodedVariants(value: string): string[] {
   const variants = new Set<string>();
   const utf8Buf = Buffer.from(value, "utf8");
 
+  const addIfValid = (candidate: string): void => {
+    if (candidate !== value && candidate.length >= MIN_VAULT_SCRUB_LENGTH) {
+      variants.add(candidate);
+    }
+  };
+
   try {
+    // Full standalone Base64 & Base64URL
     const b64 = utf8Buf.toString("base64");
     const b64NoPad = b64.replace(/=+$/, "");
     const b64Url = utf8Buf.toString("base64url");
-    const urlEncoded = encodeURIComponent(value);
-    const urlEncodedLower = urlEncoded.replace(/%[0-9A-F]{2}/g, (m) =>
-      m.toLowerCase()
-    );
-    const formUrlEncoded = urlEncoded.replace(/%20/g, "+");
-    const jsonEscaped = JSON.stringify(value).slice(1, -1);
-    const jsonDoubleEscaped = JSON.stringify(jsonEscaped).slice(1, -1);
+    addIfValid(b64);
+    addIfValid(b64NoPad);
+    addIfValid(b64Url);
 
-    const candidates = [
-      b64,
-      b64NoPad,
-      b64Url,
-      urlEncoded,
-      urlEncodedLower,
-      formUrlEncoded,
-      jsonEscaped,
-      jsonDoubleEscaped,
-    ];
+    // 3 byte-alignment offsets (k = 0, 1, 2) stable cores for embedded Base64 / Base64URL
+    for (let k = 0; k < 3; k++) {
+      const padded =
+        k === 0 ? utf8Buf : Buffer.concat([Buffer.alloc(k, 0), utf8Buf]);
+      const headTrim = Math.ceil((4 * k) / 3); // 0, 2, 3
+      const remainder = (k + utf8Buf.length) % 3;
+      const tailTrim = remainder === 0 ? 0 : 1;
 
-    for (const candidate of candidates) {
-      if (
-        candidate !== value &&
-        candidate.length >= MIN_VAULT_SCRUB_LENGTH
-      ) {
-        variants.add(candidate);
+      const stdFull = padded.toString("base64").replace(/=+$/, "");
+      const stdCore = stdFull.slice(
+        headTrim,
+        tailTrim > 0 ? stdFull.length - tailTrim : stdFull.length
+      );
+      addIfValid(stdCore);
+
+      const urlFull = padded.toString("base64url");
+      const urlCore = urlFull.slice(
+        headTrim,
+        tailTrim > 0 ? urlFull.length - tailTrim : urlFull.length
+      );
+      addIfValid(urlCore);
+
+      if (k !== 0) {
+        padded.fill(0);
       }
     }
+
+    // URL-encoded variants (uppercase %XX — matched against normalizePercentHexUpper)
+    const urlEncoded = encodeURIComponent(value);
+    const urlRfc3986 = encodeRfc3986Strict(value);
+    const formUrlEncoded = urlEncoded.replace(/%20/g, "+");
+    const formRfc3986 = urlRfc3986.replace(/%20/g, "+");
+    addIfValid(urlEncoded);
+    addIfValid(urlRfc3986);
+    addIfValid(formUrlEncoded);
+    addIfValid(formRfc3986);
+
+    // JSON-escaped variants (standard, PHP \/, Python ensure_ascii \uXXXX, double-escaped)
+    const jsonEscaped = JSON.stringify(value).slice(1, -1);
+    const jsonPhpSlash = jsonEscaped.replace(/\//g, "\\/");
+    const jsonAscii = jsonEscapeAsciiOnly(jsonEscaped);
+    const jsonAsciiSlash = jsonAscii.replace(/\//g, "\\/");
+    const jsonDoubleEscaped = JSON.stringify(jsonEscaped).slice(1, -1);
+
+    addIfValid(jsonEscaped);
+    addIfValid(jsonPhpSlash);
+    addIfValid(jsonAscii);
+    addIfValid(jsonAsciiSlash);
+    addIfValid(jsonDoubleEscaped);
   } finally {
     utf8Buf.fill(0);
   }
@@ -462,12 +601,28 @@ function generateEncodedVariants(value: string): string[] {
   return [...variants];
 }
 
-function resolveNonOverlappingSpans(spans: RawMatchSpan[]): RawMatchSpan[] {
-  if (spans.length <= 1) {
-    return spans;
+function selectPrimarySpan(a: RawMatchSpan, b: RawMatchSpan): RawMatchSpan {
+  if (b.priority !== a.priority) {
+    return b.priority > a.priority ? b : a;
+  }
+  const lenA = a.end - a.start;
+  const lenB = b.end - b.start;
+  if (lenB !== lenA) {
+    return lenB > lenA ? b : a;
+  }
+  return b.start < a.start ? b : a;
+}
+
+/**
+ * Merges overlapping match spans into their union interval so partial tails of
+ * overlapping secrets can NEVER leak. Selects the highest-priority replacement
+ * label while preserving all participating spans for finding reporting.
+ */
+function mergeOverlappingSpans(spans: RawMatchSpan[]): MergedSpanGroup[] {
+  if (spans.length === 0) {
+    return [];
   }
 
-  // Sort by earliest start, then longest match, then highest priority
   spans.sort((a, b) => {
     if (a.start !== b.start) return a.start - b.start;
     const lenDiff = b.end - b.start - (a.end - a.start);
@@ -475,15 +630,24 @@ function resolveNonOverlappingSpans(spans: RawMatchSpan[]): RawMatchSpan[] {
     return b.priority - a.priority;
   });
 
-  const accepted: RawMatchSpan[] = [];
-  let lastEnd = -1;
+  const groups: MergedSpanGroup[] = [];
   for (const span of spans) {
-    if (span.start >= lastEnd) {
-      accepted.push(span);
-      lastEnd = span.end;
+    const prev = groups[groups.length - 1];
+    if (prev && span.start < prev.end) {
+      prev.end = Math.max(prev.end, span.end);
+      prev.primary = selectPrimarySpan(prev.primary, span);
+      prev.members.push(span);
+    } else {
+      groups.push({
+        start: span.start,
+        end: span.end,
+        primary: span,
+        members: [span],
+      });
     }
   }
-  return accepted;
+
+  return groups;
 }
 
 interface ScrubAccumulator {
@@ -515,29 +679,129 @@ function recordFinding(
   }
 }
 
+function recordMergedGroupFindings(
+  acc: ScrubAccumulator,
+  group: MergedSpanGroup
+): void {
+  // Record every distinct secret that contributed to this merged redaction span
+  const seenInGroup = new Set<string>();
+  for (const member of group.members) {
+    const key = `${member.source}|${member.label}|${member.fingerprint}`;
+    if (!seenInGroup.has(key)) {
+      seenInGroup.add(key);
+      recordFinding(acc, member);
+    }
+  }
+}
+
+function finalizeOutcome<T>(value: T, acc: ScrubAccumulator): ScrubOutcome<T> {
+  const labels = [...acc.labels].sort();
+  const fingerprints = [...acc.fingerprints].sort();
+  const findings = [...acc.findingsMap.values()];
+
+  return {
+    value,
+    output: value,
+    count: acc.count,
+    matchCount: acc.count,
+    redacted: acc.count > 0,
+    labels,
+    fingerprints,
+    findings,
+  };
+}
+
+function createEmptyAccumulator(): ScrubAccumulator {
+  return {
+    count: 0,
+    labels: new Set(),
+    fingerprints: new Set(),
+    findingsMap: new Map(),
+  };
+}
+
+function findUnclosedPemStart(text: string): number {
+  if (!text.includes("-----BEGIN ")) {
+    return -1;
+  }
+  let earliest = -1;
+  for (const beginMarker of PEM_BEGIN_MARKERS) {
+    const endMarker = PEM_END_MARKERS[beginMarker];
+    const lastBegin = text.lastIndexOf(beginMarker);
+    if (lastBegin === -1) {
+      continue;
+    }
+    const endAfter = text.indexOf(endMarker, lastBegin + beginMarker.length);
+    if (endAfter === -1) {
+      if (earliest === -1 || lastBegin < earliest) {
+        earliest = lastBegin;
+      }
+    }
+  }
+  return earliest;
+}
+
 export class SecretScrubber {
   private matcher: AhoCorasickMatcher;
+  private readonly fingerprintKey: Buffer;
   private destroyed = false;
 
-  constructor(initialEntries: ReadonlyArray<ScrubberVaultEntry> = []) {
+  constructor(
+    initialEntriesOrOptions:
+      | ReadonlyArray<ScrubberVaultEntry>
+      | SecretScrubberOptions = [],
+    options?: SecretScrubberOptions
+  ) {
+    let resolvedEntries: ReadonlyArray<ScrubberVaultEntry>;
+    let resolvedOptions: SecretScrubberOptions;
+
+    if (Array.isArray(initialEntriesOrOptions)) {
+      resolvedEntries = initialEntriesOrOptions;
+      resolvedOptions = options ?? {};
+    } else {
+      const optObj = initialEntriesOrOptions as SecretScrubberOptions;
+      resolvedOptions = optObj;
+      resolvedEntries = optObj.initialEntries ?? [];
+    }
+
+    this.fingerprintKey = resolvedOptions.masterKey
+      ? deriveFingerprintKey(resolvedOptions.masterKey)
+      : crypto.randomBytes(32);
+
     this.matcher = new AhoCorasickMatcher();
-    if (initialEntries.length > 0) {
-      this.rebuild(initialEntries);
+    if (resolvedEntries.length > 0) {
+      this.rebuild(resolvedEntries);
+    }
+  }
+
+  private assertActive(): void {
+    if (this.destroyed) {
+      throw new ScrubberError(
+        "SCRUBBER_DESTROYED",
+        "SecretScrubber instance has been destroyed and cannot scrub further data (fail-closed)."
+      );
     }
   }
 
   /**
-   * Atomically rebuilds Layer A (exact Vault secrets + Base64/Base64URL/URL/JSON
-   * encoded variants) and zeroizes the previous automaton's secret buffers.
+   * Atomically rebuilds Layer A (exact Vault secrets + 3-offset Base64/Base64URL
+   * cores + URL/RFC3986/JSON/PHP/ASCII-escaped variants) and returns indexing
+   * stats including any secrets skipped for being shorter than 8 chars.
    */
-  public rebuild(entries: ReadonlyArray<ScrubberVaultEntry>): void {
+  public rebuild(
+    entries: ReadonlyArray<ScrubberVaultEntry>
+  ): ScrubberRebuildResult {
+    this.assertActive();
+
     const nextMatcher = new AhoCorasickMatcher();
+    const skippedNames: string[] = [];
 
     for (const entry of entries) {
       if (
         typeof entry.value !== "string" ||
         entry.value.length < MIN_VAULT_SCRUB_LENGTH
       ) {
+        skippedNames.push(sanitizeLabel(entry.name));
         continue;
       }
 
@@ -546,7 +810,7 @@ export class SecretScrubber {
       const fingerprint =
         entry.fingerprint && entry.fingerprint.length >= 8
           ? entry.fingerprint.slice(0, 64)
-          : computeSecretFingerprint(entry.value);
+          : computeSecretFingerprint(entry.value, this.fingerprintKey);
 
       nextMatcher.addPattern(entry.value, {
         label,
@@ -571,8 +835,15 @@ export class SecretScrubber {
     nextMatcher.compile();
     const previous = this.matcher;
     this.matcher = nextMatcher;
-    this.destroyed = false;
     previous.destroy();
+
+    return {
+      indexedPatternCount: this.matcher.patternCount,
+      skippedShortSecrets: {
+        count: skippedNames.length,
+        names: skippedNames,
+      },
+    };
   }
 
   /**
@@ -583,11 +854,16 @@ export class SecretScrubber {
   }
 
   /**
-   * Zeroizes all internal Layer A secret buffers and clears the Aho-Corasick trie.
+   * Clears the Aho-Corasick trie and zeroizes the HMAC fingerprint subkey.
+   * Subsequent calls to `scrubText`, `scrubValue`, `rebuild`, or
+   * `createStreamScrubber` fail closed by throwing `ScrubberError("SCRUBBER_DESTROYED")`.
    */
   public destroy(): void {
-    this.matcher.destroy();
-    this.destroyed = true;
+    if (!this.destroyed) {
+      this.matcher.destroy();
+      this.fingerprintKey.fill(0);
+      this.destroyed = true;
+    }
   }
 
   public get isDestroyed(): boolean {
@@ -595,7 +871,7 @@ export class SecretScrubber {
   }
 
   private collectPatternSpans(text: string): RawMatchSpan[] {
-    const spans = findPemPrivateKeySpans(text);
+    const spans = findPemPrivateKeySpans(text, this.fingerprintKey);
 
     for (const rule of HIGH_CONFIDENCE_SECRET_PATTERNS) {
       const matcher = rule.regex;
@@ -624,7 +900,6 @@ export class SecretScrubber {
           matchedSecret = captured;
         }
 
-        // Skip if already redacted marker
         if (matchedSecret.startsWith("[REDACTED:")) {
           continue;
         }
@@ -636,7 +911,10 @@ export class SecretScrubber {
           label,
           replacement: `[REDACTED:${label}]`,
           source: "pattern",
-          fingerprint: computeSecretFingerprint(matchedSecret),
+          fingerprint: computeSecretFingerprint(
+            matchedSecret,
+            this.fingerprintKey
+          ),
           priority: 10,
         });
       }
@@ -645,13 +923,17 @@ export class SecretScrubber {
     return spans;
   }
 
-  private scrubStringInto(text: string, acc: ScrubAccumulator): string {
+  private findAllMergedSpans(text: string): MergedSpanGroup[] {
     if (text.length === 0) {
-      return text;
+      return [];
     }
 
-    const layerASpans = this.matcher.search(text);
+    // Equal-length %xx -> %XX normalization catches mixed-case URL encodings
+    // without shifting character coordinates in `text`.
+    const normalizedForLayerA = normalizePercentHexUpper(text);
+    const layerASpans = this.matcher.search(normalizedForLayerA);
     const layerBSpans = this.collectPatternSpans(text);
+
     const allSpans =
       layerASpans.length === 0
         ? layerBSpans
@@ -659,30 +941,82 @@ export class SecretScrubber {
           ? layerASpans
           : [...layerASpans, ...layerBSpans];
 
-    if (allSpans.length === 0) {
-      return text;
-    }
+    return mergeOverlappingSpans(allSpans);
+  }
 
-    const resolved = resolveNonOverlappingSpans(allSpans);
-    if (resolved.length === 0) {
+  private applyMergedGroups(
+    text: string,
+    groups: readonly MergedSpanGroup[],
+    acc: ScrubAccumulator
+  ): string {
+    if (groups.length === 0) {
       return text;
     }
 
     const parts: string[] = [];
     let cursor = 0;
-    for (const span of resolved) {
-      if (span.start > cursor) {
-        parts.push(text.slice(cursor, span.start));
+    for (const group of groups) {
+      if (group.start > cursor) {
+        parts.push(text.slice(cursor, group.start));
       }
-      parts.push(span.replacement);
-      recordFinding(acc, span);
-      cursor = span.end;
+      parts.push(group.primary.replacement);
+      recordMergedGroupFindings(acc, group);
+      cursor = group.end;
     }
     if (cursor < text.length) {
       parts.push(text.slice(cursor));
     }
-
     return parts.join("");
+  }
+
+  private scrubStringInto(text: string, acc: ScrubAccumulator): string {
+    if (text.length === 0) {
+      return text;
+    }
+    const merged = this.findAllMergedSpans(text);
+    return this.applyMergedGroups(text, merged, acc);
+  }
+
+  private scrubLayerAOnly(text: string, acc: ScrubAccumulator): string | null {
+    if (text.length < MIN_VAULT_SCRUB_LENGTH) {
+      return null;
+    }
+    const spans = this.matcher.search(normalizePercentHexUpper(text));
+    if (spans.length === 0) {
+      return null;
+    }
+    const merged = mergeOverlappingSpans(spans);
+    return this.applyMergedGroups(text, merged, acc);
+  }
+
+  private scrubBinaryView(
+    view: ArrayBufferView,
+    acc: ScrubAccumulator
+  ): unknown {
+    const rawBuf = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+    const asUtf8 = rawBuf.toString("utf8");
+    const merged = this.findAllMergedSpans(asUtf8);
+
+    if (merged.length > 0) {
+      // Binary match: replace whole binary payload with marker instead of corrupting via UTF-8 re-encoding
+      for (const group of merged) {
+        recordMergedGroupFindings(acc, group);
+      }
+      return merged[0]!.primary.replacement;
+    }
+
+    // No secret found: preserve original binary type with a clean copy
+    if (Buffer.isBuffer(view)) {
+      return Buffer.from(rawBuf);
+    }
+    const copyBuf = rawBuf.buffer.slice(
+      rawBuf.byteOffset,
+      rawBuf.byteOffset + rawBuf.byteLength
+    );
+    const Ctor = view.constructor as new (
+      buffer: ArrayBufferLike
+    ) => ArrayBufferView;
+    return new Ctor(copyBuf);
   }
 
   private scrubRecursive(
@@ -690,30 +1024,33 @@ export class SecretScrubber {
     depth: number,
     maxDepth: number,
     ancestors: WeakSet<object>,
+    memo: WeakMap<object, unknown>,
     acc: ScrubAccumulator
   ): unknown {
     if (typeof value === "string") {
       return this.scrubStringInto(value, acc);
     }
 
+    if (typeof value === "number" || typeof value === "bigint") {
+      const redacted = this.scrubLayerAOnly(String(value), acc);
+      return redacted !== null ? redacted : value;
+    }
+
     if (
       value === null ||
-      typeof value === "number" ||
       typeof value === "boolean" ||
       typeof value === "undefined" ||
-      typeof value === "bigint" ||
       typeof value === "symbol"
     ) {
       return value;
     }
 
     if (depth >= maxDepth) {
-      // Fail-closed: never return unscrubbed deep subtrees that could smuggle secrets
       const marker = "[REDACTED:MAX_DEPTH_EXCEEDED]";
       recordFinding(acc, {
         label: "MAX_DEPTH_EXCEEDED",
         source: "pattern",
-        fingerprint: computeSecretFingerprint(marker),
+        fingerprint: computeSecretFingerprint(marker, this.fingerprintKey),
       });
       return marker;
     }
@@ -726,15 +1063,18 @@ export class SecretScrubber {
       return "[Circular]";
     }
 
+    if (memo.has(value)) {
+      return memo.get(value);
+    }
+
     if (value instanceof Date) {
       return new Date(value.getTime());
     }
 
-    if (Buffer.isBuffer(value)) {
-      const asText = value.toString("utf8");
-      const before = acc.count;
-      const scrubbed = this.scrubStringInto(asText, acc);
-      return acc.count > before ? Buffer.from(scrubbed, "utf8") : Buffer.from(value);
+    if (Buffer.isBuffer(value) || ArrayBuffer.isView(value)) {
+      const result = this.scrubBinaryView(value, acc);
+      memo.set(value, result);
+      return result;
     }
 
     ancestors.add(value);
@@ -747,9 +1087,11 @@ export class SecretScrubber {
             depth + 1,
             maxDepth,
             ancestors,
+            memo,
             acc
           );
         }
+        memo.set(value, outArr);
         return outArr;
       }
 
@@ -758,20 +1100,36 @@ export class SecretScrubber {
       const sourceObj = value as Record<string, unknown>;
       for (const rawKey of Object.keys(sourceObj)) {
         const cleanKey = this.scrubStringInto(rawKey, acc);
+        let targetKey = cleanKey;
+        if (Object.prototype.hasOwnProperty.call(outObj, targetKey)) {
+          let suffix = 2;
+          while (
+            Object.prototype.hasOwnProperty.call(
+              outObj,
+              `${cleanKey}#${suffix}`
+            )
+          ) {
+            suffix += 1;
+          }
+          targetKey = `${cleanKey}#${suffix}`;
+        }
+
         const scrubbedProp = this.scrubRecursive(
           sourceObj[rawKey],
           depth + 1,
           maxDepth,
           ancestors,
+          memo,
           acc
         );
-        Object.defineProperty(outObj, cleanKey, {
+        Object.defineProperty(outObj, targetKey, {
           value: scrubbedProp,
           enumerable: true,
           writable: true,
           configurable: true,
         });
       }
+      memo.set(value, outObj);
       return outObj;
     } finally {
       ancestors.delete(value);
@@ -779,74 +1137,113 @@ export class SecretScrubber {
   }
 
   /**
-   * Scrubs a single text string through Layer A (Vault exact + encoded variants)
-   * and Layer B (35+ linear-time regex patterns + O(N) PEM scanner).
+   * Scrubs a single text string through Layer A (Vault exact + 3-offset Base64
+   * & encoded variants) and Layer B (41 linear-time regexes + O(N) PEM scanner).
    */
   public scrubText(text: string): ScrubOutcome<string> {
-    const acc: ScrubAccumulator = {
-      count: 0,
-      labels: new Set(),
-      fingerprints: new Set(),
-      findingsMap: new Map(),
-    };
-
+    this.assertActive();
+    const acc = createEmptyAccumulator();
     const scrubbed = this.scrubStringInto(text, acc);
-    const labels = [...acc.labels].sort();
-    const fingerprints = [...acc.fingerprints].sort();
-    const findings = [...acc.findingsMap.values()];
-
-    return {
-      value: scrubbed,
-      output: scrubbed,
-      count: acc.count,
-      matchCount: acc.count,
-      redacted: acc.count > 0,
-      labels,
-      fingerprints,
-      findings,
-    };
+    return finalizeOutcome(scrubbed, acc);
   }
 
   /**
    * Recursively scrubs arbitrary MCP payloads (`result.content[].text`,
-   * `structuredContent`, nested objects & arrays) with depth cap `<= 32`
-   * and `Object.create(null)` prototype-pollution protection.
+   * `structuredContent`, nested objects, arrays, numbers, and binary views)
+   * with depth cap `<= 32`, DAG memoization, and `Object.create(null)`
+   * prototype-pollution protection.
    */
   public scrubValue<T = unknown>(
     value: T,
     options: ScrubOptions = {}
   ): ScrubOutcome<T> {
+    this.assertActive();
     const requestedDepth = options.maxDepth ?? MAX_SCRUB_DEPTH;
     const maxDepth = Math.max(1, Math.min(MAX_SCRUB_DEPTH, requestedDepth));
 
-    const acc: ScrubAccumulator = {
-      count: 0,
-      labels: new Set(),
-      fingerprints: new Set(),
-      findingsMap: new Map(),
-    };
-
+    const acc = createEmptyAccumulator();
     const scrubbed = this.scrubRecursive(
       value,
       0,
       maxDepth,
       new WeakSet(),
+      new WeakMap(),
       acc
     ) as T;
 
-    const labels = [...acc.labels].sort();
-    const fingerprints = [...acc.fingerprints].sort();
-    const findings = [...acc.findingsMap.values()];
+    return finalizeOutcome(scrubbed, acc);
+  }
+
+  /**
+   * Creates a stateful streaming scrubber (for SSE chunks / stderr ring buffers)
+   * that retains a rolling tail holdback of `max(maxPatternLen - 1, 160)` chars
+   * so secrets split across chunk boundaries are caught and redacted cleanly.
+   */
+  public createStreamScrubber(): StreamScrubber {
+    this.assertActive();
+    let pending = "";
 
     return {
-      value: scrubbed,
-      output: scrubbed,
-      count: acc.count,
-      matchCount: acc.count,
-      redacted: acc.count > 0,
-      labels,
-      fingerprints,
-      findings,
+      push: (chunk: string): ScrubOutcome<string> => {
+        this.assertActive();
+        const acc = createEmptyAccumulator();
+        if (chunk.length === 0) {
+          return finalizeOutcome("", acc);
+        }
+
+        const combined = pending + chunk;
+        const holdback = Math.max(
+          Math.max(0, this.matcher.maxPatternLength - 1),
+          STREAM_LAYER_B_MIN_HOLDBACK
+        );
+
+        let safeCut = combined.length - holdback;
+        if (safeCut <= 0) {
+          pending = combined;
+          return finalizeOutcome("", acc);
+        }
+
+        // If an unclosed PEM block started in the buffer, hold it until END or cap
+        const unclosedPemIdx = findUnclosedPemStart(combined);
+        if (
+          unclosedPemIdx !== -1 &&
+          combined.length - unclosedPemIdx < STREAM_MAX_UNCLOSED_PEM_BUFFER
+        ) {
+          safeCut = Math.min(safeCut, unclosedPemIdx);
+          if (safeCut <= 0) {
+            pending = combined;
+            return finalizeOutcome("", acc);
+          }
+        }
+
+        const allGroups = this.findAllMergedSpans(combined);
+        for (const group of allGroups) {
+          if (group.start < safeCut && group.end > safeCut) {
+            safeCut = group.start;
+          }
+        }
+
+        if (safeCut <= 0) {
+          pending = combined;
+          return finalizeOutcome("", acc);
+        }
+
+        const readyGroups = allGroups.filter((g) => g.end <= safeCut);
+        const emitted = this.applyMergedGroups(
+          combined.slice(0, safeCut),
+          readyGroups,
+          acc
+        );
+        pending = combined.slice(safeCut);
+        return finalizeOutcome(emitted, acc);
+      },
+
+      flush: (): ScrubOutcome<string> => {
+        this.assertActive();
+        const remaining = pending;
+        pending = "";
+        return this.scrubText(remaining);
+      },
     };
   }
 }

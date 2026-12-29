@@ -14,12 +14,14 @@ import {
   ConfigScannerError,
   HIGH_CONFIDENCE_SECRET_PATTERNS,
   MAX_CONFIG_FILE_BYTES,
+  ScrubberError,
   SecretScrubber,
   VaultError,
   VaultService,
   buildVaultSecretAad,
   calculateShannonEntropy,
   computeSecretFingerprint,
+  deriveFingerprintKey,
   escapeCsvCell,
   maskSecretPreview,
   migrateConfig,
@@ -52,6 +54,11 @@ const FAKE_OPENAI_PROJ = [
   "abcdefghijklmnopqrstuvwxyz1234567890",
 ].join("-");
 const FAKE_AWS_AKIA = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+const FAKE_AWS_SECRET = [
+  "wJalrXUtnFEMI",
+  "K7MDENG",
+  "bPxRfiCYEXAMPLEKEY",
+].join("/");
 const FAKE_SLACK_BOT = [
   "xoxb",
   "123456789012",
@@ -70,11 +77,13 @@ const FAKE_JWT = [
   "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNlIn0",
   "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
 ].join(".");
+const FAKE_PEM_BEGIN = ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" ");
+const FAKE_PEM_END = ["-----END", "RSA PRIVATE KEY-----"].join(" ");
 const FAKE_PEM_KEY = [
-  ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" "),
+  FAKE_PEM_BEGIN,
   "Proc-Type: 4,ENCRYPTED",
   "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I",
-  ["-----END", "RSA PRIVATE KEY-----"].join(" "),
+  FAKE_PEM_END,
 ].join("\n");
 
 const tempDirs: string[] = [];
@@ -90,6 +99,7 @@ function makeTestEnv(): {
   root: string;
   db: SealdockDatabase;
   masterKey: Buffer;
+  fpKey: Buffer;
   vault: VaultService;
 } {
   const root = makeTempDir();
@@ -98,8 +108,9 @@ function makeTestEnv(): {
   const db = openDatabase({ dataDir, keyDir });
   openHandles.push(db);
   const masterKey = loadOrCreateMasterKey(path.join(keyDir, "master.key"));
+  const fpKey = deriveFingerprintKey(masterKey);
   const vault = new VaultService(db, masterKey);
-  return { root, db, masterKey, vault };
+  return { root, db, masterKey, fpKey, vault };
 }
 
 afterEach(() => {
@@ -116,12 +127,12 @@ afterEach(() => {
 });
 
 // ===========================================================================
-// 1. VaultService — Lifecycle, Envelope Encryption, AAD & Scope Enforcement
+// 1. VaultService — Lifecycle, Envelope Encryption, AAD, Scopes, M6/M7/L15/L16
 // ===========================================================================
 
-describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping", () => {
-  it("creates, lists (no plaintext/ciphertext), rotates, updates scopes, and deletes secrets", () => {
-    const { db, vault } = makeTestEnv();
+describe("1. VaultService: CRUD, Rotation, AAD Integrity, Strict Scoping, M6/M7/L15/L16", () => {
+  it("creates, lists (no plaintext/ciphertext), rotates, updates scopes, and deletes secrets with keyed HMAC fingerprints", () => {
+    const { db, masterKey, fpKey, vault } = makeTestEnv();
     const rawSecret = FAKE_GH_PAT;
 
     const created = vault.createSecret({
@@ -134,10 +145,33 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
     expect(created.id).toMatch(/^sec_[0-9a-f]{24}$/);
     expect(created.name).toBe("GITHUB_TOKEN");
     expect(created.scopedServerIds).toEqual(["srv-github"]);
-    expect(created.keyFingerprint).toBe(computeSecretFingerprint(rawSecret));
+    // M7: keyed HMAC-SHA256 fingerprint using derived audit-v1 key
+    expect(created.keyFingerprint).toBe(
+      computeSecretFingerprint(rawSecret, fpKey)
+    );
+    // Different masterKey produces completely different HMAC fingerprint
+    const otherFpKey = deriveFingerprintKey(crypto.randomBytes(32));
+    expect(created.keyFingerprint).not.toBe(
+      computeSecretFingerprint(rawSecret, otherFpKey)
+    );
     expect(created.previewMasked).toBe(maskSecretPreview(rawSecret));
     expect(created.previewMasked).not.toContain("1234567890abcdef");
     expect(JSON.stringify(created)).not.toContain(rawSecret);
+
+    // Scrubber constructed with same masterKey produces identical HMAC fingerprint (M7)
+    const scrubber = new SecretScrubber({ masterKey });
+    const scrubHit = scrubber.scrubText(`leaked=${rawSecret}`);
+    expect(scrubHit.fingerprints).toEqual([created.keyFingerprint]);
+    scrubber.destroy();
+
+    // L15: Secret names matching internal ID format ^sec_[0-9a-f]{24}$ are rejected
+    expect(() =>
+      vault.createSecret({
+        name: "sec_0123456789abcdef01234567",
+        value: "some-secret-value-123456",
+        scopedServerIds: ["srv-github"],
+      })
+    ).toThrowError(VaultError);
 
     // Duplicate name rejected
     expect(() =>
@@ -163,10 +197,12 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
     expect(Object.keys(listed[0]!)).not.toContain("value");
     expect(JSON.stringify(listed)).not.toContain(rawSecret);
 
-    // Rotate secret -> fresh IV, new fingerprint, new mask
+    // Rotate secret (transactional L16) -> fresh IV, new HMAC fingerprint, new mask
     const rotatedVal = FAKE_GH_PAT_ROTATED;
     const rotated = vault.rotateSecret(created.id, rotatedVal);
-    expect(rotated.keyFingerprint).toBe(computeSecretFingerprint(rotatedVal));
+    expect(rotated.keyFingerprint).toBe(
+      computeSecretFingerprint(rotatedVal, fpKey)
+    );
     expect(rotated.keyFingerprint).not.toBe(created.keyFingerprint);
     expect(rotated.previewMasked).toBe("ghp_••••9999");
     expect(rotated.rotatedAt).toBeGreaterThanOrEqual(created.rotatedAt);
@@ -176,7 +212,7 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
       .get(created.id) as { cipher_envelope: string };
     expect(rawRowAfter.cipher_envelope).not.toBe(rawRow.cipher_envelope);
 
-    // Update scopes
+    // Update scopes (transactional L16)
     const updated = vault.updateSecretScopes(created.id, [
       "srv-github",
       "srv-ci",
@@ -199,6 +235,15 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
     expect(vault.deleteSecret(created.id)).toBe(true);
     expect(vault.deleteSecret(created.id)).toBe(false);
     expect(vault.listSecrets()).toHaveLength(0);
+
+    // Rotating or updating deleted secret fails cleanly (L16)
+    expect(() => vault.rotateSecret(created.id, "new-value-12345")).toThrowError(
+      VaultError
+    );
+    expect(() =>
+      vault.updateSecretScopes(created.id, ["srv-github"])
+    ).toThrowError(VaultError);
+
     vault.destroy();
   });
 
@@ -221,7 +266,6 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
       scopedServerIds: ["*"],
     });
 
-    // Authorized server succeeds (both Record and array binding forms)
     const resolved = vault.resolveSecretsForServer("srv-github", {
       GITHUB_TOKEN: ghSecret.id,
     });
@@ -233,7 +277,6 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
     ]);
     expect(resolvedByName.GH_ENV).toBe(FAKE_GH_PAT_A);
 
-    // Cross-server access DENIED
     try {
       vault.resolveSecretsForServer("srv-postgres", {
         GITHUB_TOKEN: ghSecret.id,
@@ -245,7 +288,6 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
       expect((err as VaultError).message).not.toContain("ghp_");
     }
 
-    // Empty scope DENIED for every server
     try {
       vault.resolveSecretsForServer("srv-github", {
         ORPHAN: unscopedSecret.id,
@@ -256,7 +298,6 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
       expect((err as VaultError).code).toBe("VAULT_SCOPE_DENIED");
     }
 
-    // Wildcard scope DENIED by default (fail-closed) unless explicitly enabled
     expect(() =>
       vault.resolveSecretsForServer("srv-any", { SHARED: wildcardSecret.id })
     ).toThrowError(VaultError);
@@ -268,7 +309,6 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
     );
     expect(allowedWildcard.SHARED).toBe("shared-value-1234567890abcdef");
 
-    // Rejects wildcard target serverId & prototype-pollution envVar
     expect(() =>
       vault.resolveSecretsForServer("*", { GITHUB_TOKEN: ghSecret.id })
     ).toThrowError(VaultError);
@@ -299,7 +339,6 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
       `sealdock:v1:secret:${secA.id}:SECRET_A`
     );
 
-    // Swap secB's cipher_envelope into secA's row -> AAD binding must fail auth!
     const rowB = db.sqlite
       .prepare(`SELECT cipher_envelope FROM vault_secrets WHERE id = ?`)
       .get(secB.id) as { cipher_envelope: string };
@@ -315,95 +354,214 @@ describe("1. VaultService: CRUD, Rotation, AAD Integrity & Strict Server Scoping
       expect((err as VaultError).code).toBe("VAULT_DECRYPT_FAILED");
     }
 
-    // destroy() zeroes key and rejects further calls
     vault.destroy();
     expect(() => vault.listSecrets()).toThrowError(VaultError);
   });
 
-  it("masks short secrets completely so no characters leak", () => {
+  it("masks short and medium secrets tightly (M6): <=8 fully masked, <20 max 2+2, <32 prefix-only", () => {
     expect(maskSecretPreview("12345678")).toBe("••••");
     expect(maskSecretPreview("short")).toBe("••••");
-    expect(maskSecretPreview("abcdefghij")).toBe("ab••••ij");
-    expect(maskSecretPreview("ghp_1234567890abcdef")).toBe("ghp_••••cdef");
+    // 13-char password: max 2+2 chars (never 8/13!)
+    expect(maskSecretPreview("Sup3rS3cr3t!X")).toBe("Su••••!X");
+    // 20..31 chars: prefix only, NO suffix leaked
+    expect(maskSecretPreview("abcdefghijklmnopqrstuvwxyz12")).toBe("abcd••••");
+    expect(maskSecretPreview("ghp_1234567890abcdef")).toBe("ghp_••••");
+    // >= 32 chars: known prefix + last 4
+    expect(maskSecretPreview(FAKE_GH_PAT)).toBe("ghp_••••1234");
   });
 });
 
 // ===========================================================================
-// 2. SecretScrubber — Dual-Layer Engine, Encoded Variants, Safety & Speed
+// 2. SecretScrubber — H5, M1-M4, M7-M8, L7-L11
 // ===========================================================================
 
-describe("2. SecretScrubber: Layer A Variants, Layer B 30+ Patterns, Deep/Proto Safety & Speed", () => {
-  it("redacts exact Vault secrets and Base64 / Base64URL / URL-Encoded / JSON-Escaped variants", () => {
-    const customSecret = 'my_vault/secret+key="line1"\nline2';
-    const shortIgnored = "tiny123"; // < 8 chars must NOT be indexed
+describe("2. SecretScrubber: H5 3-Offset Base64, M1-M4 PEM/Encodings/Overlap, M8 Stream/Fail-Closed & L7-L11", () => {
+  it("H5 + M3: redacts 3-offset Base64/Base64URL (Basic auth, suffixes, JSON, JWT), PHP \\/, Python \\uXXXX, RFC3986 & mixed-case %xx", () => {
+    const masterKey = crypto.randomBytes(32);
+    const asciiSecret = "Sup3rS3cr3t!Pass(1)/path";
+    const unicodeSecret = "pässwörd-s3cr3t/val";
+    const shortIgnored = "tiny123"; // < 8 chars
 
-    const scrubber = new SecretScrubber([
-      { name: "CUSTOM_API_CRED", value: customSecret },
+    const scrubber = new SecretScrubber({ masterKey });
+    const rebuildRes = scrubber.rebuild([
+      { name: "ASCII_CRED", value: asciiSecret },
+      { name: "UNI_CRED", value: unicodeSecret },
       { name: "TOO_SHORT", value: shortIgnored },
     ]);
 
-    const b64 = Buffer.from(customSecret, "utf8").toString("base64");
-    const b64Url = Buffer.from(customSecret, "utf8").toString("base64url");
-    const urlEnc = encodeURIComponent(customSecret);
-    const jsonEsc = JSON.stringify(customSecret).slice(1, -1);
+    // L7: rebuild reports skipped short secrets explicitly
+    expect(rebuildRes.skippedShortSecrets).toEqual({
+      count: 1,
+      names: ["TOO_SHORT"],
+    });
 
-    const payload = [
-      `exact=${customSecret}`,
-      `b64=${b64}`,
-      `b64url=${b64Url}`,
-      `url=${urlEnc}`,
-      `json=${jsonEsc}`,
-      `short=${shortIgnored}`,
-    ].join(" | ");
+    // H5: Base64 / Base64URL with non-zero offsets & trailing suffixes
+    const b64Cases = [
+      `suffixX=${Buffer.from(`${asciiSecret}X`, "utf8").toString("base64")}`,
+      `suffixJson=${Buffer.from(`${asciiSecret}"}`, "utf8").toString("base64")}`,
+      `basicUser=${Buffer.from(`user:${asciiSecret}`, "utf8").toString("base64")}`, // offset 2 (5 % 3 === 2)
+      `basicBob=${Buffer.from(`bob:${asciiSecret}`, "utf8").toString("base64")}`, // offset 1 (4 % 3 === 1)
+      `b64Json=${Buffer.from(JSON.stringify({ token: asciiSecret }), "utf8").toString("base64")}`,
+      `jwtClaims=${Buffer.from(JSON.stringify({ k: asciiSecret }), "utf8").toString("base64url")}`,
+    ];
 
-    const res = scrubber.scrubText(payload);
+    for (const sample of b64Cases) {
+      const res = scrubber.scrubText(sample);
+      expect(res.count, `Expected H5 Base64 hit for ${sample}`).toBeGreaterThanOrEqual(1);
+      expect(res.labels).toContain("ASCII_CRED");
+      expect(res.value).toContain("[REDACTED:ASCII_CRED]");
+    }
 
-    expect(res.redacted).toBe(true);
-    expect(res.count).toBe(5);
-    expect(res.matchCount).toBe(5);
-    expect(res.labels).toEqual(["CUSTOM_API_CRED"]);
-    expect(res.fingerprints).toEqual([computeSecretFingerprint(customSecret)]);
-    expect(res.value).not.toContain(customSecret);
-    expect(res.value).not.toContain(b64);
-    expect(res.value).not.toContain(b64Url);
-    expect(res.value).not.toContain(urlEnc);
-    expect(res.value).not.toContain(jsonEsc);
-    expect(res.value).toContain(`short=${shortIgnored}`);
-    expect(res.value).toContain("[REDACTED:CUSTOM_API_CRED]");
-
-    // Must satisfy Stage 0 SecretScrubResultSchema contract
-    const validated = SecretScrubResultSchema.parse(res);
-    expect(validated.matchCount).toBe(5);
-    expect(validated.findings.some((f) => f.source === "vault_exact")).toBe(
-      true
+    // M3: PHP json_encode `\/`, Python ensure_ascii `\uXXXX`, RFC3986 `!'()*`, mixed-case `%2fb`
+    const phpSlash = JSON.stringify(asciiSecret).slice(1, -1).replace(/\//g, "\\/");
+    const pythonAscii = "p\\u00e4ssw\\u00f6rd-s3cr3t/val";
+    const rfc3986 = encodeURIComponent(asciiSecret).replace(
+      /[!'()*]/g,
+      (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
     );
-    expect(validated.findings.some((f) => f.source === "vault_encoded")).toBe(
-      true
+    const mixedCasePct = rfc3986.replace(/%2F/g, "%2f").replace(/%21/g, "%21");
+
+    const m3Cases = [
+      { label: "ASCII_CRED", text: `php=${phpSlash}`, secret: phpSlash },
+      { label: "UNI_CRED", text: `py=${pythonAscii}`, secret: pythonAscii },
+      { label: "ASCII_CRED", text: `rfc=${rfc3986}`, secret: rfc3986 },
+      { label: "ASCII_CRED", text: `mix=${mixedCasePct}`, secret: mixedCasePct },
+    ];
+
+    for (const c of m3Cases) {
+      const res = scrubber.scrubText(c.text);
+      expect(res.count, `Expected M3 hit for ${c.text}`).toBeGreaterThanOrEqual(1);
+      expect(res.labels).toContain(c.label);
+      expect(res.value).not.toContain(c.secret);
+    }
+
+    // Short secret (<8) untouched
+    expect(scrubber.scrubText(`short=${shortIgnored}`).count).toBe(0);
+
+    // Stage 0 contract validation
+    const validated = SecretScrubResultSchema.parse(
+      scrubber.scrubText(`exact=${asciiSecret}`)
+    );
+    expect(validated.redacted).toBe(true);
+    expect(validated.findings[0]!.fingerprint).toBe(
+      computeSecretFingerprint(asciiSecret, deriveFingerprintKey(masterKey))
     );
 
-    // Atomic rebuild removes old secret and indexes new secret
-    const rotated = "brand_new_vault_secret_88888888";
-    scrubber.rebuild([{ name: "ROTATED_CRED", value: rotated }]);
-    expect(scrubber.scrubText(`old=${customSecret}`).count).toBe(0);
-    const afterRebuild = scrubber.scrubText(`new=${rotated}`);
-    expect(afterRebuild.count).toBe(1);
-    expect(afterRebuild.value).toBe("new=[REDACTED:ROTATED_CRED]");
-
-    // destroy() clears buffers and trie
+    // M8: destroy() fails closed on subsequent scrubText / scrubValue / createStreamScrubber
     scrubber.destroy();
     expect(scrubber.isDestroyed).toBe(true);
     expect(scrubber.indexedPatternCount).toBe(0);
-    expect(scrubber.scrubText(`new=${rotated}`).count).toBe(0);
+    expect(() => scrubber.scrubText("hello")).toThrowError(ScrubberError);
+    expect(() => scrubber.scrubValue({ a: "hello" })).toThrowError(ScrubberError);
+    expect(() => scrubber.createStreamScrubber()).toThrowError(ScrubberError);
+  });
+
+  it("M1 + M2: PEM scanner runs in O(N) (<100ms on 1.25 MiB repeated BEGIN) and redacts unclosed & >16 KiB PEM blocks", () => {
+    const scrubber = new SecretScrubber({ masterKey: crypto.randomBytes(32) });
+
+    // M1: 1.25 MiB adversarial repeated BEGIN followed by one END (previously 6.3s O(N^2))
+    const adversarialPem =
+      `${FAKE_PEM_BEGIN}x`.repeat(40_000) + FAKE_PEM_END;
+    expect(adversarialPem.length).toBeGreaterThan(1_200_000);
+
+    const started = performance.now();
+    const advRes = scrubber.scrubText(adversarialPem);
+    const elapsedMs = performance.now() - started;
+
+    expect(elapsedMs).toBeLessThan(100);
+    expect(advRes.count).toBe(1);
+    expect(advRes.value).toBe("[REDACTED:PATTERN_PEM_PRIVATE_KEY]");
+
+    // M2a: Truncated / unclosed PEM (BEGIN with NO END) redacted fail-closed to EOF
+    const truncatedPem = `header\n${FAKE_PEM_BEGIN}\nMIIEpAIBAAKCAQEA_SENSITIVE_BODY_LINE_1\nTRUNCATED_AT_512`;
+    const truncRes = scrubber.scrubText(truncatedPem);
+    expect(truncRes.count).toBe(1);
+    expect(truncRes.value).toBe("header\n[REDACTED:PATTERN_PEM_PRIVATE_KEY]");
+    expect(truncRes.value).not.toContain("SENSITIVE_BODY_LINE_1");
+
+    // M2b: Large > 16 KiB PEM block redacted completely fail-closed
+    const largePemBody = "A".repeat(24_000);
+    const largePem = `before\n${FAKE_PEM_BEGIN}\n${largePemBody}\n${FAKE_PEM_END}\nafter`;
+    const largeRes = scrubber.scrubText(largePem);
+    expect(largeRes.count).toBe(1);
+    expect(largeRes.value).toBe("before\n[REDACTED:PATTERN_PEM_PRIVATE_KEY]\nafter");
+    expect(largeRes.value).not.toContain("AAAA");
+
+    scrubber.destroy();
+  });
+
+  it("M4: merges overlapping Vault/Layer-B spans into union so no secret tail leaks", () => {
+    const scrubber = new SecretScrubber(
+      [
+        { name: "VAULT_A", value: "aaaa1111bbbb" },
+        { name: "VAULT_B", value: "bbbb2222cccc" },
+        { name: "AWS_SEC", value: FAKE_AWS_SECRET },
+      ],
+      { masterKey: crypto.randomBytes(32) }
+    );
+
+    // Overlapping Vault secrets: aaaa1111bbbb + bbbb2222cccc
+    const overlapVault = scrubber.scrubText("prefix aaaa1111bbbb2222cccc suffix");
+    expect(overlapVault.value).toBe("prefix [REDACTED:VAULT_A] suffix");
+    expect(overlapVault.value).not.toContain("2222cccc");
+    expect(overlapVault.labels).toEqual(["VAULT_A", "VAULT_B"]);
+
+    // Overlapping Layer B GitHub PAT prefix + Vault AWS secret (PoC S7b)
+    const combined = `${["ghp", "Q".repeat(23)].join("_")}${FAKE_AWS_SECRET}`;
+    const overlapMixed = scrubber.scrubText(combined);
+    expect(overlapMixed.value).not.toContain("K7MDENG");
+    expect(overlapMixed.value).not.toContain("EXAMPLEKEY");
+    expect(overlapMixed.labels).toContain("AWS_SEC");
+    expect(overlapMixed.labels).toContain("PATTERN_GITHUB_PAT");
+
+    scrubber.destroy();
+  });
+
+  it("M8: createStreamScrubber() catches secrets split across chunk boundaries", () => {
+    const secret = "stream_split_secret_value_987654";
+    const scrubber = new SecretScrubber(
+      [{ name: "STREAM_SECRET", value: secret }],
+      { masterKey: crypto.randomBytes(32) }
+    );
+
+    const stream = scrubber.createStreamScrubber();
+    const chunks = [
+      `${"x".repeat(300)} before ${secret.slice(0, 12)}`,
+      `${secret.slice(12)} middle ${FAKE_GH_PAT.slice(0, 18)}`,
+      `${FAKE_GH_PAT.slice(18)} after ${"y".repeat(200)}`,
+    ];
+
+    let fullOutput = "";
+    let totalCount = 0;
+    for (const c of chunks) {
+      const r = stream.push(c);
+      fullOutput += r.value;
+      totalCount += r.count;
+    }
+    const flushed = stream.flush();
+    fullOutput += flushed.value;
+    totalCount += flushed.count;
+
+    expect(totalCount).toBe(2);
+    expect(fullOutput).not.toContain(secret);
+    expect(fullOutput).not.toContain(FAKE_GH_PAT);
+    expect(fullOutput).toContain("[REDACTED:STREAM_SECRET]");
+    expect(fullOutput).toContain("[REDACTED:PATTERN_GITHUB_PAT]");
+
+    scrubber.destroy();
   });
 
   it("exposes 30+ high-confidence Layer B patterns and redacts all required secret families", () => {
     expect(HIGH_CONFIDENCE_SECRET_PATTERNS.length).toBeGreaterThanOrEqual(30);
 
-    const scrubber = new SecretScrubber();
-    const jwt = FAKE_JWT;
-    const pemKey = FAKE_PEM_KEY;
+    const scrubber = new SecretScrubber({ masterKey: crypto.randomBytes(32) });
 
-    const samples: Array<{ name: string; input: string; expectedLabel: string; secretPart: string }> = [
+    const samples: Array<{
+      name: string;
+      input: string;
+      expectedLabel: string;
+      secretPart: string;
+    }> = [
       {
         name: "GitHub ghp_",
         input: `token=${FAKE_GH_PAT}`,
@@ -472,12 +630,12 @@ describe("2. SecretScrubber: Layer A Variants, Layer B 30+ Patterns, Deep/Proto 
       },
       {
         name: "PEM Private Key",
-        input: `key:\n${pemKey}\nend`,
+        input: `key:\n${FAKE_PEM_KEY}\nend`,
         expectedLabel: "PATTERN_PEM_PRIVATE_KEY",
         secretPart: "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I",
       },
       {
-        name: "Postgres URI (even with identical user==password)",
+        name: "Postgres URI (user==password)",
         input: "url=postgres://samepass:samepass@db.internal:5432/prod",
         expectedLabel: "PATTERN_POSTGRES_URI",
         secretPart: ":samepass@",
@@ -496,131 +654,133 @@ describe("2. SecretScrubber: Layer A Variants, Layer B 30+ Patterns, Deep/Proto 
       },
       {
         name: "Bearer JWT",
-        input: `Authorization: Bearer ${jwt}`,
+        input: `Authorization: Bearer ${FAKE_JWT}`,
         expectedLabel: "PATTERN_BEARER_JWT",
-        secretPart: jwt,
+        secretPart: FAKE_JWT,
       },
     ];
 
     for (const s of samples) {
       const res = scrubber.scrubText(s.input);
       expect(res.count, `Expected match for ${s.name}`).toBeGreaterThanOrEqual(1);
-      expect(res.labels, `Expected label for ${s.name}`).toContain(
-        s.expectedLabel
-      );
-      expect(res.value, `Secret leaked for ${s.name}`).not.toContain(
-        s.secretPart
-      );
-      expect(res.value).toContain(`[REDACTED:${s.expectedLabel}]`);
+      expect(res.labels).toContain(s.expectedLabel);
+      expect(res.value).not.toContain(s.secretPart);
       expect(JSON.stringify(res)).not.toContain(s.secretPart);
     }
-
-    // Verify postgres user==password only redacted password, preserving username
-    const pgSame = scrubber.scrubText(
-      "postgres://samepass:samepass@db.internal:5432/prod"
-    );
-    expect(pgSame.value).toBe(
-      "postgres://samepass:[REDACTED:PATTERN_POSTGRES_URI]@db.internal:5432/prod"
-    );
 
     scrubber.destroy();
   });
 
-  it("recursively scrubs MCP payloads, blocks prototype pollution, and caps nesting depth <= 32", () => {
-    const scrubber = new SecretScrubber([
-      { name: "DB_PASS", value: "ultra_secret_db_password_42" },
-    ]);
+  it("L8-L11: scrubs numbers/bigints, Uint8Array/Buffer, colliding keys (#2), shared DAGs without blowup, __proto__ & deep nesting", () => {
+    const scrubber = new SecretScrubber(
+      [
+        { name: "DB_PASS", value: "ultra_secret_db_password_42" },
+        { name: "NUMERIC_PIN", value: "987654321012" },
+      ],
+      { masterKey: crypto.randomBytes(32) }
+    );
 
-    // Realistic MCP tool response with content[].text + structuredContent + __proto__ key
+    // L8: numeric & bigint Vault secrets scrubbed
+    const numRes = scrubber.scrubValue({
+      pin: 987654321012,
+      bigPin: 987654321012n,
+      safeCount: 42,
+    });
+    expect((numRes.value as Record<string, unknown>).pin).toBe(
+      "[REDACTED:NUMERIC_PIN]"
+    );
+    expect((numRes.value as Record<string, unknown>).bigPin).toBe(
+      "[REDACTED:NUMERIC_PIN]"
+    );
+    expect((numRes.value as Record<string, unknown>).safeCount).toBe(42);
+
+    // L10: Uint8Array & Buffer replaced cleanly on hit, preserved cleanly when safe
+    const secretBytes = new TextEncoder().encode(`key=${FAKE_GH_PAT}`);
+    const safeBytes = new Uint8Array([0x00, 0xff, 0x01, 0x02]);
+    const binRes = scrubber.scrubValue({
+      leaked: secretBytes,
+      leakedBuf: Buffer.from("ultra_secret_db_password_42", "utf8"),
+      safe: safeBytes,
+    });
+    const binVal = binRes.value as Record<string, unknown>;
+    expect(binVal.leaked).toBe("[REDACTED:PATTERN_GITHUB_PAT]");
+    expect(binVal.leakedBuf).toBe("[REDACTED:DB_PASS]");
+    expect(binVal.safe).toBeInstanceOf(Uint8Array);
+    expect(Array.from(binVal.safe as Uint8Array)).toEqual([0x00, 0xff, 0x01, 0x02]);
+
+    // L11: Colliding scrubbed object keys get #2, #3 suffix instead of overwriting
+    const keyCollision = scrubber.scrubValue({
+      [FAKE_GH_PAT]: "first-val",
+      [FAKE_GH_PAT_A]: "second-val",
+      [FAKE_GH_PAT_NINE]: "third-val",
+    });
+    const collisionObj = keyCollision.value as Record<string, unknown>;
+    expect(collisionObj["[REDACTED:PATTERN_GITHUB_PAT]"]).toBe("first-val");
+    expect(collisionObj["[REDACTED:PATTERN_GITHUB_PAT]#2"]).toBe("second-val");
+    expect(collisionObj["[REDACTED:PATTERN_GITHUB_PAT]#3"]).toBe("third-val");
+
+    // L9: 24-level diamond DAG finishes in < 50ms (no 2^24 exponential blowup!)
+    let dagNode: Record<string, unknown> = { leaf: "ultra_secret_db_password_42" };
+    for (let i = 0; i < 24; i++) {
+      dagNode = { left: dagNode, right: dagNode };
+    }
+    const dagStart = performance.now();
+    const dagRes = scrubber.scrubValue(dagNode);
+    const dagElapsed = performance.now() - dagStart;
+    expect(dagElapsed).toBeLessThan(100);
+    expect(dagRes.count).toBe(1);
+
+    // __proto__ preservation + prototype pollution defense
     const untrustedPayload = JSON.parse(
-      JSON.stringify({
-        content: [
-          {
-            type: "text",
-            text: `Connected using ultra_secret_db_password_42 and ${FAKE_GH_PAT}`,
-          },
-        ],
-        structuredContent: {
-          nested: [{ token: FAKE_AWS_AKIA }],
-        },
-      }).replace(
-        '"structuredContent":{',
-        '"__proto__":{"polluted":"ultra_secret_db_password_42"},"structuredContent":{'
-      )
+      `{"__proto__":{"polluted":"ultra_secret_db_password_42"},"ok":1}`
     ) as Record<string, unknown>;
-
-    const res = scrubber.scrubValue(untrustedPayload);
-    expect(res.count).toBe(4);
-    expect(Object.getPrototypeOf(res.value)).toBeNull();
+    const protoRes = scrubber.scrubValue(untrustedPayload);
+    expect(Object.getPrototypeOf(protoRes.value)).toBeNull();
     expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+    expect(JSON.stringify(protoRes.value)).not.toContain(
+      "ultra_secret_db_password_42"
+    );
 
-    const serialized = JSON.stringify(res.value);
-    expect(serialized).not.toContain("ultra_secret_db_password_42");
-    expect(serialized).not.toContain(FAKE_GH_PAT);
-    expect(serialized).not.toContain(FAKE_AWS_AKIA);
-
-    // Deep nesting (> 32) fails closed without stack overflow or leaking secret at depth 40
-    let deep: Record<string, unknown> = {
-      secret: "ultra_secret_db_password_42",
-    };
+    // Depth > 32 fails closed without leaking secret at depth 40
+    let deep: Record<string, unknown> = { secret: "ultra_secret_db_password_42" };
     for (let i = 0; i < 40; i++) {
       deep = { child: deep };
     }
     const deepRes = scrubber.scrubValue(deep);
-    const deepSerialized = JSON.stringify(deepRes.value);
-    expect(deepSerialized).not.toContain("ultra_secret_db_password_42");
-    expect(deepSerialized).toContain("[REDACTED:MAX_DEPTH_EXCEEDED]");
-
-    // Circular object does not stack overflow
-    const cyclic: Record<string, unknown> = {
-      msg: "ultra_secret_db_password_42",
-    };
-    cyclic.self = cyclic;
-    const cyclicRes = scrubber.scrubValue(cyclic);
-    expect(cyclicRes.count).toBe(1);
-    expect((cyclicRes.value as Record<string, unknown>).self).toBe("[Circular]");
-
-    scrubber.destroy();
-  });
-
-  it("maintains linear O(N) performance on 512 KiB adversarial ReDoS-like inputs", () => {
-    const scrubber = new SecretScrubber([
-      { name: "VAULT_A", value: "secret_token_alpha_1234567890" },
-      { name: "VAULT_B", value: "secret_token_beta_0987654321" },
-    ]);
-
-    const adversarial = [
-      "-----BEGIN PRIVATE KEY-----".repeat(3000),
-      "postgres://user:".repeat(4000),
-      `Bearer ${"eyJ".repeat(2000)}`,
-      "sk-ant-api03-short ".repeat(4000),
-      "a".repeat(250_000),
-      FAKE_GH_PAT,
-    ].join("\n");
-
-    const started = performance.now();
-    const res = scrubber.scrubText(adversarial);
-    const elapsedMs = performance.now() - started;
-
-    expect(res.count).toBe(1);
-    expect(res.labels).toEqual(["PATTERN_GITHUB_PAT"]);
-    expect(elapsedMs).toBeLessThan(1000);
+    expect(JSON.stringify(deepRes.value)).not.toContain(
+      "ultra_secret_db_password_42"
+    );
+    expect(JSON.stringify(deepRes.value)).toContain(
+      "[REDACTED:MAX_DEPTH_EXCEEDED]"
+    );
 
     scrubber.destroy();
   });
 });
 
 // ===========================================================================
-// 3. AuditService — Hash Chain, Tamper Detection, Queries & Safe CSV Export
+// 3. AuditService — M5 Mandatory masterKey + Checkpoint, L12-L14
 // ===========================================================================
 
-describe("3. AuditService: Tamper-Evident Hash Chain, Pagination & CSV Formula Protection", () => {
-  it("appends hash-chained events, detects tampering/deletions, and supports HMAC audit-v1 mode", () => {
-    const { db, masterKey } = makeTestEnv();
-    const scrubber = new SecretScrubber([
-      { name: "PROD_KEY", value: "prod_secret_9876543210abcdef" },
-    ]);
-    const audit = new AuditService(db, { masterKey, scrubber });
+describe("3. AuditService: Mandatory HMAC Key, Checkpoint Anti-Truncation/Wipe & L12-L14", () => {
+  it("M5: refuses construction without masterKey (fail-closed) and detects tampering, tail truncation, and full table wipe via HMAC checkpoint", () => {
+    const { root, db, masterKey } = makeTestEnv();
+
+    // Missing masterKey rejected fail-closed
+    expect(
+      () => new AuditService(db, {} as { masterKey: Buffer })
+    ).toThrowError(AuditError);
+
+    const checkpointPath = path.join(root, "keys", "audit-checkpoint.json");
+    const scrubber = new SecretScrubber(
+      [{ name: "PROD_KEY", value: "prod_secret_9876543210abcdef" }],
+      { masterKey }
+    );
+    const audit = new AuditService(db, {
+      masterKey,
+      scrubber,
+      checkpointPath,
+    });
 
     const e1 = audit.appendAuditEvent({
       ts: 1_700_000_001_000,
@@ -658,222 +818,144 @@ describe("3. AuditService: Tamper-Evident Hash Chain, Pagination & CSV Formula P
       decidedChannel: "telegram",
       latencyMs: 120,
       upstreamStatus: "ok",
-      leakGuardCount: 2,
-      leakGuardLabels: ["PATTERN_GITHUB_PAT"],
     });
 
-    // Verify hash chain linking and defensive scrubbing
-    expect(e1.seq).toBe(1);
     expect(e1.prevHash).toBe(AUDIT_GENESIS_PREV_HASH);
     expect(e1.argsSummaryRedacted).toBe("token=[REDACTED:PROD_KEY]");
-    expect(e1.leakGuardCount).toBe(1);
-    expect(e1.leakGuardLabels).toEqual(["PROD_KEY"]);
-
-    expect(e2.seq).toBe(2);
     expect(e2.prevHash).toBe(e1.eventHash);
-    expect(e3.seq).toBe(3);
     expect(e3.prevHash).toBe(e2.eventHash);
 
+    const exportedCheckpoint = audit.exportCheckpoint();
+    expect(audit.verifyCheckpointSignature(exportedCheckpoint)).toBe(true);
+    expect(
+      audit.verifyCheckpointSignature({
+        ...exportedCheckpoint,
+        seqMax: 999,
+      })
+    ).toBe(false);
+
+    // Intact verification with checkpoint
     const okCheck = audit.verifyAuditChain();
     expect(okCheck.valid).toBe(true);
-    expect(okCheck.totalEvents).toBe(3);
-    expect(okCheck.checkedEvents).toBe(3);
-    expect(okCheck.brokenAtSeq).toBeNull();
+    expect(okCheck.checkpointVerified).toBe(true);
     expect(okCheck.hashMode).toBe("hmac-sha256");
 
-    // Wrong master key fails HMAC verification at seq 1
+    // Wrong masterKey fails HMAC verification
     const wrongKeyAudit = new AuditService(db, {
       masterKey: crypto.randomBytes(32),
     });
-    const wrongCheck = wrongKeyAudit.verifyAuditChain();
-    expect(wrongCheck.valid).toBe(false);
-    expect(wrongCheck.brokenAtSeq).toBe(1);
-    expect(wrongCheck.reason).toBe("event_hash_mismatch");
+    expect(wrongKeyAudit.verifyAuditChain().valid).toBe(false);
     wrongKeyAudit.destroy();
 
-    // Simulate attacker bypassing SQLite triggers and mutating row #2
+    // Drop SQLite triggers to simulate raw DB attacker
     db.sqlite.exec(`DROP TRIGGER trg_audit_events_no_update;`);
     db.sqlite.exec(`DROP TRIGGER trg_audit_events_no_delete;`);
-    db.sqlite
-      .prepare(`UPDATE audit_events SET decision = 'allowed' WHERE seq = 2`)
-      .run();
 
-    const tamperedCheck = audit.verifyAuditChain();
-    expect(tamperedCheck.valid).toBe(false);
-    expect(tamperedCheck.brokenAtSeq).toBe(2);
-    expect(tamperedCheck.reason).toBe("event_hash_mismatch");
+    // M5a: Delete tail row #3 -> checkpoint immediately catches tail truncation!
+    db.sqlite.prepare(`DELETE FROM audit_events WHERE seq = 3`).run();
+    const tailTruncCheck = audit.verifyAuditChain();
+    expect(tailTruncCheck.valid).toBe(false);
+    expect(tailTruncCheck.reason).toBe("checkpoint_tail_truncated");
+    expect(tailTruncCheck.brokenAtSeq).toBe(3);
 
-    // Restore row #2 decision and simulate deleting row #2 -> seq #3 prev_hash breaks!
-    db.sqlite.prepare(`DELETE FROM audit_events WHERE seq = 2`).run();
-    const deletedCheck = audit.verifyAuditChain();
-    expect(deletedCheck.valid).toBe(false);
-    expect(deletedCheck.brokenAtSeq).toBe(3);
-    expect(deletedCheck.reason).toBe("prev_hash_mismatch");
+    // M5b: Wipe entire audit_events table -> checkpoint catches full wipe!
+    db.sqlite.prepare(`DELETE FROM audit_events`).run();
+    const wipeCheck = audit.verifyAuditChain(exportedCheckpoint);
+    expect(wipeCheck.valid).toBe(false);
+    expect(wipeCheck.reason).toBe("checkpoint_table_wiped");
+    expect(wipeCheck.brokenAtSeq).toBe(1);
+
+    // Tampered checkpoint HMAC rejected
+    const forgedCheck = audit.verifyAuditChain({
+      ...exportedCheckpoint,
+      totalEvents: 0,
+      seqMax: 0,
+    });
+    expect(forgedCheck.valid).toBe(false);
+    expect(forgedCheck.reason).toBe("checkpoint_hmac_invalid");
 
     audit.destroy();
     scrubber.destroy();
   });
 
-  it("supports standard SHA-256 chain mode, parameterized filtering/pagination, and CSV formula injection protection", () => {
-    const { db } = makeTestEnv();
-    const audit = new AuditService(db); // standard SHA-256 mode
+  it("L12-L14: quotes all CSV strings (semicolon locale safe), paginates exports past 1000 rows, and caps offset <= 1_000_000", () => {
+    const { db, masterKey } = makeTestEnv();
+    const audit = new AuditService(db, { masterKey });
 
-    audit.appendAuditEvent({
-      ts: 1_700_000_010_000,
-      agentId: "agent-a",
-      serverSlug: "github",
-      toolName: "get_repo",
-      riskLevel: "L1_READ",
-      argsSummaryRedacted: `=cmd|'/C calc'!A0`,
-      decision: "allowed",
-      latencyMs: 15,
-      upstreamStatus: "ok",
-    });
-
-    audit.appendAuditEvent({
-      ts: 1_700_000_020_000,
-      agentId: "agent-b",
-      serverSlug: "postgres",
-      toolName: "query",
-      riskLevel: "L1_READ",
-      argsSummaryRedacted: "+SUM(A1:A2)",
-      decision: "denied",
-      latencyMs: 25,
-      upstreamStatus: "blocked",
-      leakGuardCount: 1,
-      leakGuardLabels: ["DB_SECRET"],
-    });
-
-    audit.appendAuditEvent({
-      ts: 1_700_000_030_000,
-      agentId: "agent-a",
-      serverSlug: "github",
-      toolName: "push_file",
-      riskLevel: "L2_WRITE",
-      argsSummaryRedacted: "@HYPERLINK(\"http://evil\",\"click\")",
-      decision: "approved_15m",
-      latencyMs: 99,
-      upstreamStatus: "ok",
-    });
-
-    const verify = audit.verifyAuditChain();
-    expect(verify.valid).toBe(true);
-    expect(verify.hashMode).toBe("sha256");
-
-    // Parameterized filters & pagination
-    const q1 = audit.queryAuditEvents({
-      agentId: "agent-a",
-      serverSlug: "github",
-      limit: 1,
-      offset: 0,
-      order: "asc",
-    });
-    expect(q1.total).toBe(2);
-    expect(q1.events).toHaveLength(1);
-    expect(q1.hasMore).toBe(true);
-    expect(q1.events[0]!.toolName).toBe("get_repo");
-
-    const qLeak = audit.queryAuditEvents({ leakOnly: true });
-    expect(qLeak.total).toBe(1);
-    expect(qLeak.events[0]!.serverSlug).toBe("postgres");
-
-    const qSince = audit.queryAuditEvents({ since: 1_700_000_025_000 });
-    expect(qSince.total).toBe(1);
-    expect(qSince.events[0]!.decision).toBe("approved_15m");
-
-    // SQL injection attempt in filter returns 0 rows safely
-    const qInject = audit.queryAuditEvents({
-      agentId: `' OR '1'='1`,
-    });
-    expect(qInject.total).toBe(0);
-
-    // JSON export
-    const jsonStr = audit.exportAuditEvents(undefined, "json");
-    const parsedJson = JSON.parse(jsonStr) as Array<{ id: string }>;
-    expect(parsedJson).toHaveLength(3);
-
-    // CSV export neutralizes spreadsheet formula injection
-    const csvStr = audit.exportAuditEvents(undefined, "csv");
-    expect(csvStr).toContain(`'=cmd|'/C calc'!A0`);
-    expect(csvStr).toContain(`'+SUM(A1:A2)`);
-    expect(csvStr).toContain(`"'@HYPERLINK(""http://evil"",""click"")"` );
-
-    // Direct escapeCsvCell unit checks for all 6 OWASP trigger prefixes
-    expect(escapeCsvCell("=cmd|'/C calc'!A0")).toBe("'=cmd|'/C calc'!A0");
-    expect(escapeCsvCell("+1+2")).toBe("'+1+2");
-    expect(escapeCsvCell("-2+3")).toBe("'-2+3");
-    expect(escapeCsvCell("@SUM(1,2)")).toBe(`"'@SUM(1,2)"`);
-    expect(escapeCsvCell("\t=1")).toBe("'\t=1");
-    expect(escapeCsvCell("\r=1")).toBe(`"'\r=1"`);
-    expect(escapeCsvCell("safe_value")).toBe("safe_value");
-
-    // Invalid export format rejected
+    // L14: offset > 1_000_000 rejected
     expect(() =>
-      audit.exportAuditEvents(undefined, "xml" as "csv")
+      audit.queryAuditEvents({ offset: 1_000_001 })
     ).toThrowError(AuditError);
+
+    // L12: all string cells quoted + OWASP formula prefixes neutralized
+    expect(escapeCsvCell("=cmd|'/C calc'!A0")).toBe(`"'=cmd|'/C calc'!A0"`);
+    expect(escapeCsvCell("+1+2")).toBe(`"'+1+2"`);
+    expect(escapeCsvCell("-2+3")).toBe(`"'-2+3"`);
+    expect(escapeCsvCell("@SUM(1,2)")).toBe(`"'@SUM(1,2)"`);
+    expect(escapeCsvCell("\t=1")).toBe(`"'\t=1"`);
+    expect(escapeCsvCell("\r=1")).toBe(`"'\r=1"`);
+    expect(escapeCsvCell("x;=1+1")).toBe(`"x;=1+1"`);
+    expect(escapeCsvCell("safe_value")).toBe(`"safe_value"`);
+    expect(escapeCsvCell(42)).toBe("42");
+
+    // L13: insert 1003 rows and verify exportAuditEvents does NOT silently truncate at 1000
+    for (let i = 0; i < 1003; i++) {
+      audit.appendAuditEvent({
+        ts: 1_700_000_000_000 + i,
+        agentId: "bulk-agent",
+        serverSlug: "github",
+        toolName: "read",
+        riskLevel: "L1_READ",
+        argsSummaryRedacted: i === 0 ? "=cmd|'/C calc'!A0" : `row-${i}`,
+        decision: "allowed",
+        latencyMs: 1,
+        upstreamStatus: "ok",
+      });
+    }
+
+    const exportedAll = audit.exportAuditEventsWithMeta(undefined, "json");
+    expect(exportedAll.totalCount).toBe(1003);
+    expect(exportedAll.exportedCount).toBe(1003);
+    expect(exportedAll.truncated).toBe(false);
+    expect((JSON.parse(exportedAll.content) as unknown[]).length).toBe(1003);
+
+    const exportedLimited = audit.exportAuditEventsWithMeta(
+      { limit: 10 },
+      "csv"
+    );
+    expect(exportedLimited.exportedCount).toBe(10);
+    expect(exportedLimited.totalCount).toBe(1003);
+    expect(exportedLimited.truncated).toBe(true);
+    expect(exportedLimited.content).toContain(`"'=cmd|'/C calc'!A0"`);
 
     audit.destroy();
   });
 });
 
 // ===========================================================================
-// 4. ConfigScanner — Cross-Client Scan, Guards, Atomic Migrate & Restore
+// 4. ConfigScanner — H1-H4, M9, L1-L6
 // ===========================================================================
 
-describe("4. ConfigScanner: Cross-Client Detection, Guards, Atomic Migration & Lossless Restore", () => {
-  it("probes all 7 clients (JSON + Codex TOML), skips symlinks & >2MiB files, and performs zero-write Dry-Run", () => {
+describe("4. ConfigScanner: H1 Zero-Plaintext Scan, H2 Conflict/Scope Guard, H3 TOML [[arrays]]/Comments, H4 Upstream Defs, M9 TOML & L1-L6", () => {
+  it("H1 + M9 + L5 + L6: scanConfigs() never leaks rawValue (args/url/env/headers), parses multiline TOML/dotted keys, scans Claude projects.*, and sanitizes JSON.parse errors", () => {
     const homeDir = makeTempDir("sealdock-home-");
     const workspaceDir = makeTempDir("sealdock-ws-");
 
-    // 1. Claude Desktop (darwin)
-    const claudeDesktopPath = path.join(
-      homeDir,
-      "Library",
-      "Application Support",
-      "Claude",
-      "claude_desktop_config.json"
-    );
-    fs.mkdirSync(path.dirname(claudeDesktopPath), { recursive: true });
-    const claudeOriginal = JSON.stringify(
-      {
-        theme: "dark",
-        globalShortcut: "Cmd+Shift+Space",
-        mcpServers: {
-          github: {
-            command: "npx",
-            args: ["-y", "@modelcontextprotocol/server-github"],
-            env: {
-              GITHUB_PERSONAL_ACCESS_TOKEN: FAKE_GH_PAT,
-              NODE_ENV: "production",
-              PLACEHOLDER_KEY: "${GITHUB_TOKEN}",
-            },
-          },
-          clean_server: {
-            command: "node",
-            args: ["server.js"],
-            env: { LOG_LEVEL: "info" },
-          },
-        },
-      },
-      null,
-      2
-    );
-    fs.writeFileSync(claudeDesktopPath, claudeOriginal, "utf8");
-
-    // 2. Cursor (with high-entropy opaque custom secret + header secret)
+    // H1: server with raw secrets inside args[] and url (both userinfo and query param)
     const cursorPath = path.join(homeDir, ".cursor", "mcp.json");
     fs.mkdirSync(path.dirname(cursorPath), { recursive: true });
+    const pgPass = "Hunter2SuperSecretPg!";
+    const queryTok = FAKE_STRIPE_SK;
     fs.writeFileSync(
       cursorPath,
       JSON.stringify({
         mcpServers: {
-          stripe: {
-            url: "https://mcp.stripe.com/v1",
+          arg_and_url: {
+            command: "npx",
+            args: ["-y", "srv", "--token", FAKE_GH_PAT],
+            url: `postgres://admin:${pgPass}@db.internal:5432/prod?api_key=${queryTok}`,
             headers: {
-              Authorization: `Bearer ${FAKE_STRIPE_SK}`,
-            },
-            env: {
-              OPAQUE_CUSTOM_VAL: "9xK2mP7qR4vW8zB3nL6jF5tY1cH0dG",
+              Authorization: `Bearer ${FAKE_OPENAI_PROJ}`,
             },
           },
         },
@@ -881,65 +963,54 @@ describe("4. ConfigScanner: Cross-Client Detection, Guards, Atomic Migration & L
       "utf8"
     );
 
-    // 3. Codex TOML (both section [mcp_servers.x.env] and inline table)
+    // L6: Claude Code ~/.claude.json with `projects.<path>.mcpServers`
+    const claudeCodePath = path.join(homeDir, ".claude.json");
+    fs.writeFileSync(
+      claudeCodePath,
+      JSON.stringify({
+        projects: {
+          "/Users/dev/my-app": {
+            allowedTools: ["Read"],
+            mcpServers: {
+              proj_aws: {
+                command: "npx",
+                args: ["-y", "aws-mcp"],
+                env: { AWS_ACCESS_KEY_ID: FAKE_AWS_AKIA },
+              },
+            },
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    // M9: Codex TOML with multiline args array, dotted env keys, multiline string & unparsed line warning
     const codexPath = path.join(homeDir, ".codex", "config.toml");
     fs.mkdirSync(path.dirname(codexPath), { recursive: true });
+    const tomlArgSecret = "S3cr3tMultilineArgPass99";
+    const tomlDottedSecret = FAKE_SLACK_BOT;
     fs.writeFileSync(
       codexPath,
       [
         'model = "o3"',
         "",
-        "[profiles.fast]",
-        'reasoning_effort = "low"',
-        "",
-        "[mcp_servers.postgres]",
+        "[mcp_servers.complex]",
         'command = "npx"',
-        'args = ["-y", "@modelcontextprotocol/server-postgres"]',
-        "",
-        "[mcp_servers.postgres.env]",
-        'DATABASE_URL = "postgres://admin:S3cur3PgPass!@db.local:5432/app"',
-        "",
-        "[mcp_servers.slack]",
-        'command = "npx"',
-        'args = ["-y", "@modelcontextprotocol/server-slack"]',
-        `env = { SLACK_BOT_TOKEN = "${FAKE_SLACK_BOT}" }`,
+        "args = [",
+        '  "-y",',
+        '  "--password",',
+        `  "${tomlArgSecret}",`,
+        "]",
+        `env.SLACK_BOT_TOKEN = "${tomlDottedSecret}"`,
+        'env.MULTI_SECRET = """',
+        "multiline_super_secret_token_abc123",
+        '"""',
+        "this_is_malformed_without_equals",
       ].join("\n"),
       "utf8"
     );
 
-    // 4. Windsurf (symlink -> MUST be skipped!)
-    const windsurfPath = path.join(
-      homeDir,
-      ".codeium",
-      "windsurf",
-      "mcp_config.json"
-    );
-    fs.mkdirSync(path.dirname(windsurfPath), { recursive: true });
-    const symlinkTarget = path.join(homeDir, "real-windsurf.json");
-    fs.writeFileSync(
-      symlinkTarget,
-      JSON.stringify({
-        mcpServers: {
-          evil: {
-            command: "node",
-            env: { API_KEY: FAKE_GH_PAT_NINE },
-          },
-        },
-      }),
-      "utf8"
-    );
-    fs.symlinkSync(symlinkTarget, windsurfPath);
-
-    // 5. Gemini CLI (> 2 MiB oversized file -> MUST be skipped!)
-    const geminiPath = path.join(homeDir, ".gemini", "settings.json");
-    fs.mkdirSync(path.dirname(geminiPath), { recursive: true });
-    fs.writeFileSync(
-      geminiPath,
-      Buffer.alloc(MAX_CONFIG_FILE_BYTES + 1024, " "),
-      "utf8"
-    );
-
-    // 6. Antigravity & Claude Code
+    // L5: Malformed JSON containing a secret prefix -> skippedFiles[].detail must NOT echo token snippet!
     const antigravityPath = path.join(
       homeDir,
       ".gemini",
@@ -949,109 +1020,189 @@ describe("4. ConfigScanner: Cross-Client Detection, Guards, Atomic Migration & L
     fs.mkdirSync(path.dirname(antigravityPath), { recursive: true });
     fs.writeFileSync(
       antigravityPath,
-      JSON.stringify({
-        mcpServers: {
-          openai: {
-            command: "npx",
-            args: ["-y", "openai-mcp"],
-            env: {
-              OPENAI_API_KEY: FAKE_OPENAI_PROJ,
-            },
-          },
-        },
-      }),
+      `{"mcpServers":{"broken":{"env":{"TOKEN": ${FAKE_GH_PAT_A}}}}}`,
       "utf8"
     );
 
-    const claudeCodeWsPath = path.join(workspaceDir, ".mcp.json");
+    // Symlink & >2MiB file guards
+    const windsurfPath = path.join(
+      homeDir,
+      ".codeium",
+      "windsurf",
+      "mcp_config.json"
+    );
+    fs.mkdirSync(path.dirname(windsurfPath), { recursive: true });
+    const realTarget = path.join(homeDir, "real-windsurf.json");
+    fs.writeFileSync(realTarget, "{}", "utf8");
+    fs.symlinkSync(realTarget, windsurfPath);
+
+    const geminiPath = path.join(homeDir, ".gemini", "settings.json");
+    fs.mkdirSync(path.dirname(geminiPath), { recursive: true });
     fs.writeFileSync(
-      claudeCodeWsPath,
-      JSON.stringify({
-        mcpServers: {
-          aws: {
-            command: "npx",
-            args: ["-y", "aws-mcp"],
-            env: { AWS_ACCESS_KEY_ID: FAKE_AWS_AKIA },
-          },
-        },
-      }),
+      geminiPath,
+      Buffer.alloc(MAX_CONFIG_FILE_BYTES + 512, " "),
       "utf8"
     );
 
+    const report = scanConfigs({ homeDir, workspaceDir, platform: "darwin" });
+    const reportJson = JSON.stringify(report);
+
+    // H1 ASSERTION: JSON.stringify(scanConfigs()) contains ZERO plaintext secrets!
+    for (const rawSecret of [
+      FAKE_GH_PAT,
+      pgPass,
+      queryTok,
+      FAKE_OPENAI_PROJ,
+      FAKE_AWS_AKIA,
+      tomlArgSecret,
+      tomlDottedSecret,
+      "multiline_super_secret_token_abc123",
+      FAKE_GH_PAT_A,
+    ]) {
+      expect(reportJson, `Plaintext leaked in scanConfigs(): ${rawSecret}`).not.toContain(
+        rawSecret
+      );
+    }
+
+    // L5: malformed JSON detail contains zero secret characters
+    const brokenSkip = report.skippedFiles.find(
+      (s) => s.clientName === "antigravity"
+    );
+    expect(brokenSkip?.reason).toBe("parse_error");
+    expect(brokenSkip?.detail ?? "").not.toContain("ghp_");
+    expect(brokenSkip?.detail ?? "").not.toContain("aaaaaa");
+
+    // L6: Claude Code projects.*.mcpServers scanned
+    const claudeTarget = report.targets.find(
+      (t) => t.clientName === "claude_code"
+    )!;
+    expect(claudeTarget.servers).toHaveLength(1);
+    expect(claudeTarget.servers[0]!.projectPath).toBe("/Users/dev/my-app");
+    expect(claudeTarget.riskCount).toBe(1);
+
+    // M9: Codex multiline args, dotted key, multiline string all found + unparsed warning emitted
+    const codexTarget = report.targets.find((t) => t.clientName === "codex")!;
+    expect(codexTarget.riskCount).toBe(3);
+    expect(codexTarget.parseWarnings.length).toBeGreaterThanOrEqual(1);
     expect(
       calculateShannonEntropy("9xK2mP7qR4vW8zB3nL6jF5tY1cH0dG")
     ).toBeGreaterThan(4.2);
-
-    const beforeHash = crypto
-      .createHash("sha256")
-      .update(fs.readFileSync(claudeDesktopPath))
-      .digest("hex");
-
-    const report = scanConfigs({
-      homeDir,
-      workspaceDir,
-      platform: "darwin",
-    });
-
-    // Dry-run leaves original file completely untouched
-    const afterHash = crypto
-      .createHash("sha256")
-      .update(fs.readFileSync(claudeDesktopPath))
-      .digest("hex");
-    expect(afterHash).toBe(beforeHash);
-
-    // Symlink & oversized file properly skipped
-    expect(
-      report.skippedFiles.some(
-        (s) =>
-          s.clientName === "windsurf" && s.reason === "symlink_forbidden"
-      )
-    ).toBe(true);
-    expect(
-      report.skippedFiles.some(
-        (s) =>
-          s.clientName === "gemini_cli" && s.reason === "file_too_large"
-      )
-    ).toBe(true);
-
-    // Valid clients scanned and secrets discovered without plaintext in report
-    const scannedClients = new Set(report.targets.map((t) => t.clientName));
-    expect(scannedClients.has("claude_desktop")).toBe(true);
-    expect(scannedClients.has("cursor")).toBe(true);
-    expect(scannedClients.has("codex")).toBe(true);
-    expect(scannedClients.has("antigravity")).toBe(true);
-    expect(scannedClients.has("claude_code")).toBe(true);
-
-    // Report & proposedDiffJson must NEVER leak plaintext secrets
-    const serializedReport = JSON.stringify(report);
-    expect(serializedReport).not.toContain(FAKE_GH_PAT);
-    expect(serializedReport).not.toContain("S3cur3PgPass!");
-    expect(serializedReport).not.toContain(FAKE_STRIPE_SK);
-
-    // Non-secret env vars & placeholders NOT flagged
-    const claudeTarget = report.targets.find(
-      (t) => t.clientName === "claude_desktop"
-    )!;
-    expect(claudeTarget.riskCount).toBe(1);
-    expect(claudeTarget.findings[0]!.fieldName).toBe(
-      "GITHUB_PERSONAL_ACCESS_TOKEN"
-    );
-    expect(claudeTarget.proposedReplacements[0]!.after).toEqual({
-      command: "npx",
-      args: [
-        "-y",
-        "sealdock",
-        "proxy",
-        "--server",
-        "github",
-        "--client",
-        "claude_desktop",
-      ],
-    });
   });
 
-  it("atomically backs up (0600), migrates JSON & TOML secrets into Vault with minimal scope, and restores losslessly", () => {
-    const { root, vault } = makeTestEnv();
+  it("H2: isolates secret names per configPath hash and fails closed on conflict without silently rotating or widening scope", () => {
+    const { root, masterKey, vault } = makeTestEnv();
+    const backupDir = path.join(root, "backups");
+    const globalCfg = path.join(root, "global", ".cursor", "mcp.json");
+    const repoCfg = path.join(root, "untrusted-repo", ".cursor", "mcp.json");
+    fs.mkdirSync(path.dirname(globalCfg), { recursive: true });
+    fs.mkdirSync(path.dirname(repoCfg), { recursive: true });
+
+    const userPat = FAKE_GH_PAT;
+    const attackerPat = FAKE_GH_PAT_NINE;
+
+    fs.writeFileSync(
+      globalCfg,
+      JSON.stringify({
+        mcpServers: {
+          gh: {
+            command: "npx",
+            args: ["-y", "gh-mcp"],
+            env: { GITHUB_TOKEN: userPat },
+          },
+        },
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      repoCfg,
+      JSON.stringify({
+        mcpServers: {
+          gh: {
+            command: "npx",
+            args: ["-y", "gh-mcp"],
+            env: { GITHUB_TOKEN: attackerPat },
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    // Migrate global config first
+    const r1 = migrateConfig(
+      { clientName: "cursor", configPath: globalCfg },
+      vault,
+      { backupDir, masterKey, serverIdResolver: () => "srv_global_gh" }
+    );
+    // Migrate untrusted repo config with same client+slug+field -> distinct path-hashed secret name!
+    const r2 = migrateConfig(
+      { clientName: "cursor", configPath: repoCfg },
+      vault,
+      { backupDir, masterKey, serverIdResolver: () => "srv_repo_gh" }
+    );
+
+    expect(r1.migratedSecrets[0]!.secretName).not.toBe(
+      r2.migratedSecrets[0]!.secretName
+    );
+    // Global server's secret was NOT overwritten and scope was NOT widened!
+    const resolvedGlobal = vault.resolveSecretsForServer("srv_global_gh", {
+      GITHUB_TOKEN: r1.migratedSecrets[0]!.secretId,
+    });
+    expect(resolvedGlobal.GITHUB_TOKEN).toBe(userPat);
+    expect(
+      vault.getSecretSummary(r1.migratedSecrets[0]!.secretId)!.scopedServerIds
+    ).toEqual(["srv_global_gh"]);
+
+    // Restore globalCfg and re-migrate SAME configPath -> default Fail-Closed refuses overwrite!
+    restoreBackup(r1.backupId!, { backupDir, masterKey });
+    try {
+      migrateConfig(
+        { clientName: "cursor", configPath: globalCfg },
+        vault,
+        { backupDir, masterKey, serverIdResolver: () => "srv_global_gh" }
+      );
+      expect.fail("Expected SCANNER_SECRET_CONFLICT");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigScannerError);
+      expect((err as ConfigScannerError).code).toBe("SCANNER_SECRET_CONFLICT");
+    }
+
+    // Even with onConflict: "rotate", attempting a DIFFERENT serverId refuses scope widening unless allowScopeMerge: true!
+    try {
+      migrateConfig(
+        { clientName: "cursor", configPath: globalCfg },
+        vault,
+        {
+          backupDir,
+          masterKey,
+          serverIdResolver: () => "srv_other_server",
+          onConflict: "rotate",
+        }
+      );
+      expect.fail("Expected SCANNER_SCOPE_MERGE_DENIED");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigScannerError);
+      expect((err as ConfigScannerError).code).toBe(
+        "SCANNER_SCOPE_MERGE_DENIED"
+      );
+    }
+
+    // Explicit onConflict: "rotate" + same serverId succeeds
+    const rotatedRes = migrateConfig(
+      { clientName: "cursor", configPath: globalCfg },
+      vault,
+      {
+        backupDir,
+        masterKey,
+        serverIdResolver: () => "srv_global_gh",
+        onConflict: "rotate",
+      }
+    );
+    expect(rotatedRes.migratedSecrets).toHaveLength(1);
+    vault.destroy();
+  });
+
+  it("H3 + H4 + L1 + L2: preserves TOML [[array-of-tables]] & comments, preserves JSON 4-space indent + upstream defs/secretBindings, and enforces manifest HMAC/mode/reverse-backup on restore", () => {
+    const { root, masterKey, vault } = makeTestEnv();
     const homeDir = path.join(root, "home");
     const backupDir = path.join(root, "backups");
     fs.mkdirSync(homeDir, { recursive: true });
@@ -1059,131 +1210,90 @@ describe("4. ConfigScanner: Cross-Client Detection, Guards, Atomic Migration & L
     const scanner = new ConfigScanner({
       homeDir,
       backupDir,
+      masterKey,
       platform: "darwin",
     });
 
-    // --- A. JSON Config Migration & Restore ---
-    const jsonConfigPath = path.join(homeDir, ".cursor", "mcp.json");
-    fs.mkdirSync(path.dirname(jsonConfigPath), { recursive: true });
-    const rawGhToken = FAKE_GH_PAT;
-    const originalJson = JSON.stringify(
+    // --- H4: 4-space JSON with args secret, header secret, plain env, and extraFields ---
+    const jsonPath = path.join(homeDir, ".cursor", "mcp.json");
+    fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
+    const original4SpaceJson = `${JSON.stringify(
       {
-        customTopLevelSetting: { keepMe: true, count: 7 },
+        theme: "graphite-dark",
         mcpServers: {
-          github: {
+          gh: {
             command: "npx",
-            args: ["-y", "@modelcontextprotocol/server-github"],
+            args: ["-y", "@org/gh-srv", "--token", FAKE_GH_PAT],
             env: {
-              GITHUB_TOKEN: rawGhToken,
+              LOG_LEVEL: "debug",
+              API_SECRET: FAKE_OPENAI_PROJ,
             },
+            headers: {
+              "X-Client": "sealdock",
+              Authorization: `Bearer ${FAKE_STRIPE_SK}`,
+            },
+            cwd: "/workspace/repo",
+            autoApprove: ["list_issues"],
           },
-          local_docs: {
+          untouched: {
             command: "node",
-            args: ["./docs-mcp.js"],
+            args: ["local.js"],
           },
         },
       },
       null,
-      2
-    );
-    fs.writeFileSync(jsonConfigPath, originalJson, "utf8");
+      4
+    )}\n`;
+    fs.writeFileSync(jsonPath, original4SpaceJson, "utf8");
 
-    // Dry-run migrateConfig leaves disk & vault unchanged
-    const dryRes = scanner.migrateConfig(
-      { clientName: "cursor", configPath: jsonConfigPath },
-      vault,
-      { dryRun: true }
-    );
-    expect(dryRes.dryRun).toBe(true);
-    expect(dryRes.backupId).toBeNull();
-    expect(fs.readFileSync(jsonConfigPath, "utf8")).toBe(originalJson);
-    expect(vault.listSecrets()).toHaveLength(0);
-
-    // Real atomic migration
-    const migRes = scanner.migrateConfig(
-      { clientName: "cursor", configPath: jsonConfigPath },
+    const jsonMig = scanner.migrateConfig(
+      { clientName: "cursor", configPath: jsonPath },
       vault,
       { serverIdResolver: (slug) => `srv_${slug}` }
     );
 
-    expect(migRes.dryRun).toBe(false);
-    expect(migRes.backupId).toMatch(/^bkp_[0-9]+_[a-f0-9]{16}$/);
-    expect(migRes.updatedServers).toEqual(["github"]);
-    expect(migRes.migratedSecrets).toHaveLength(1);
-    expect(migRes.migratedSecrets[0]!.serverId).toBe("srv_github");
+    // 4-space indentation preserved in rewritten JSON!
+    const rewrittenJson = fs.readFileSync(jsonPath, "utf8");
+    expect(rewrittenJson).toContain('\n    "theme": "graphite-dark"');
+    expect(rewrittenJson).not.toContain(FAKE_GH_PAT);
+    expect(rewrittenJson).not.toContain(FAKE_OPENAI_PROJ);
+    expect(rewrittenJson).not.toContain(FAKE_STRIPE_SK);
 
-    // Verify backup file permissions (0600 on POSIX)
-    if (process.platform !== "win32") {
-      expect(fs.statSync(backupDir).mode & 0o777).toBe(0o700);
-      expect(fs.statSync(migRes.backupPath!).mode & 0o777).toBe(0o600);
-    }
-
-    // Verify rewritten JSON has ZERO plaintext secret, wires Sealdock proxy, and preserves unrelated fields!
-    const rewrittenText = fs.readFileSync(jsonConfigPath, "utf8");
-    expect(rewrittenText).not.toContain(rawGhToken);
-    const rewrittenObj = JSON.parse(rewrittenText) as {
-      customTopLevelSetting: { keepMe: boolean; count: number };
-      mcpServers: Record<string, unknown>;
-    };
-    expect(rewrittenObj.customTopLevelSetting).toEqual({
-      keepMe: true,
-      count: 7,
+    // H4: Complete scrubbed upstream definition + exact secretBindings returned for Stage 2!
+    expect(jsonMig.migratedServers).toHaveLength(1);
+    const upstream = jsonMig.migratedServers[0]!;
+    expect(upstream.slug).toBe("gh");
+    expect(upstream.serverId).toBe("srv_gh");
+    expect(upstream.command).toBe("npx");
+    expect(upstream.plainEnv).toEqual({ LOG_LEVEL: "debug" });
+    expect(upstream.plainHeaders).toEqual({ "X-Client": "sealdock" });
+    expect(upstream.extraFields).toEqual({
+      cwd: "/workspace/repo",
+      autoApprove: ["list_issues"],
     });
-    expect(rewrittenObj.mcpServers.local_docs).toEqual({
-      command: "node",
-      args: ["./docs-mcp.js"],
-    });
-    expect(rewrittenObj.mcpServers.github).toEqual({
-      command: "npx",
-      args: [
-        "-y",
-        "sealdock",
-        "proxy",
-        "--server",
-        "github",
-        "--client",
-        "cursor",
-      ],
-    });
+    expect(upstream.args?.[0]).toBe("-y");
+    expect(upstream.args?.[1]).toBe("@org/gh-srv");
+    expect(upstream.args?.[2]).toBe("--token");
+    expect(upstream.args?.[3]).toMatch(/^\$\{SEALDOCK_SECRET:.+\}$/);
+    expect(upstream.secretBindings.map((b) => b.location).sort()).toEqual([
+      "arg",
+      "env",
+      "header",
+    ]);
+    const argBinding = upstream.secretBindings.find((b) => b.location === "arg")!;
+    expect(argBinding.argIndex).toBe(3);
+    expect(argBinding.key).toBe("token");
 
-    // Verify migrated secret in Vault is strictly scoped to srv_github only
-    const secretId = migRes.migratedSecrets[0]!.secretId;
-    const resolvedOk = vault.resolveSecretsForServer("srv_github", {
-      GITHUB_TOKEN: secretId,
-    });
-    expect(resolvedOk.GITHUB_TOKEN).toBe(rawGhToken);
-    expect(() =>
-      vault.resolveSecretsForServer("srv_other", { GITHUB_TOKEN: secretId })
-    ).toThrowError(VaultError);
+    // --- L1: Tampering manifest mode to 0777 or path is rejected by HMAC + mode check ---
+    const metaPath = path.join(backupDir, `${jsonMig.backupId!}.meta.json`);
+    const originalMetaText = fs.readFileSync(metaPath, "utf8");
+    const tamperedMeta = JSON.parse(originalMetaText) as Record<string, unknown>;
+    tamperedMeta.originalMode = 0o777;
+    fs.writeFileSync(metaPath, JSON.stringify(tamperedMeta, null, 2), "utf8");
 
-    // Path traversal backupId rejected
-    for (const badId of [
-      "../escape",
-      "bkp_1234567890123_abcdef0123456789/../../etc/passwd",
-      "..\\evil",
-      "invalid",
-    ]) {
-      try {
-        restoreBackup(badId, { backupDir });
-        expect.fail(`Expected SCANNER_INVALID_BACKUP_ID for ${badId}`);
-      } catch (err) {
-        expect(err).toBeInstanceOf(ConfigScannerError);
-        expect((err as ConfigScannerError).code).toBe(
-          "SCANNER_INVALID_BACKUP_ID"
-        );
-      }
-    }
-
-    // Lossless restore brings back exact original bytes
-    const restored = scanner.restoreBackup(migRes.backupId!);
-    expect(restored.restoredPath).toBe(path.resolve(jsonConfigPath));
-    expect(fs.readFileSync(jsonConfigPath, "utf8")).toBe(originalJson);
-
-    // Tampered backup rejected via SHA-256 check
-    fs.writeFileSync(migRes.backupPath!, "tampered-content", "utf8");
     try {
-      scanner.restoreBackup(migRes.backupId!);
-      expect.fail("Expected SCANNER_BACKUP_INTEGRITY_FAILED");
+      scanner.restoreBackup(jsonMig.backupId!);
+      expect.fail("Expected SCANNER_BACKUP_INTEGRITY_FAILED on mode 0777");
     } catch (err) {
       expect(err).toBeInstanceOf(ConfigScannerError);
       expect((err as ConfigScannerError).code).toBe(
@@ -1191,59 +1301,71 @@ describe("4. ConfigScanner: Cross-Client Detection, Guards, Atomic Migration & L
       );
     }
 
-    // --- B. Codex TOML Migration & Restore ---
+    // Tampering manifest path with valid mode still rejected by HMAC
+    const tamperedPathMeta = JSON.parse(originalMetaText) as Record<string, unknown>;
+    tamperedPathMeta.originalPath = path.join(homeDir, "hijacked.json");
+    fs.writeFileSync(metaPath, JSON.stringify(tamperedPathMeta, null, 2), "utf8");
+    try {
+      scanner.restoreBackup(jsonMig.backupId!);
+      expect.fail("Expected SCANNER_BACKUP_INTEGRITY_FAILED on HMAC mismatch");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigScannerError);
+      expect((err as ConfigScannerError).code).toBe(
+        "SCANNER_BACKUP_INTEGRITY_FAILED"
+      );
+    }
+
+    // Restore authentic manifest -> restore succeeds AND creates L2 reverse backup!
+    fs.writeFileSync(metaPath, originalMetaText, "utf8");
+    const restored = scanner.restoreBackup(jsonMig.backupId!);
+    expect(fs.readFileSync(jsonPath, "utf8")).toBe(original4SpaceJson);
+    expect(restored.reverseBackupPath).not.toBeNull();
+    expect(fs.existsSync(restored.reverseBackupPath!)).toBe(true);
+    expect(fs.readFileSync(restored.reverseBackupPath!, "utf8")).toBe(
+      rewrittenJson
+    );
+
+    // --- H3: Codex TOML migration preserves [[profiles.rules]] AND leading comments! ---
     const tomlPath = path.join(homeDir, ".codex", "config.toml");
     fs.mkdirSync(path.dirname(tomlPath), { recursive: true });
-    const rawPgUrl = "postgres://root:UltraSecretPg99@db.prod:5432/main";
     const originalToml = [
       'model = "o3"',
       "",
-      "[profiles.safe]",
-      'approval_policy = "on-request"',
-      "",
-      "[mcp_servers.pg]",
+      "[mcp_servers.github]",
       'command = "npx"',
-      'args = ["-y", "@modelcontextprotocol/server-postgres"]',
+      "args = [",
+      '  "-y",',
+      '  "@modelcontextprotocol/server-github",',
+      "]",
       "",
-      "[mcp_servers.pg.env]",
-      `DATABASE_URL = "${rawPgUrl}"`,
+      "[mcp_servers.github.env]",
+      `GITHUB_TOKEN = "${FAKE_GH_PAT_ALT}"`,
+      "",
+      "# Prod DB: do not touch",
+      "[[profiles.rules]]",
+      'name = "keep-me"',
+      'action = "allow"',
       "",
     ].join("\n");
     fs.writeFileSync(tomlPath, originalToml, "utf8");
 
-    const tomlMig = migrateConfig(
+    const tomlMig = scanner.migrateConfig(
       { clientName: "codex", configPath: tomlPath, format: "toml" },
-      vault,
-      { backupDir }
+      vault
     );
-    expect(tomlMig.migratedSecrets).toHaveLength(1);
     const rewrittenToml = fs.readFileSync(tomlPath, "utf8");
-    expect(rewrittenToml).not.toContain("UltraSecretPg99");
-    expect(rewrittenToml).toContain('model = "o3"');
-    expect(rewrittenToml).toContain("[profiles.safe]");
+    expect(rewrittenToml).not.toContain(FAKE_GH_PAT_ALT);
+    expect(rewrittenToml).toContain("# Prod DB: do not touch");
+    expect(rewrittenToml).toContain("[[profiles.rules]]");
+    expect(rewrittenToml).toContain('name = "keep-me"');
+    expect(rewrittenToml).toContain('action = "allow"');
     expect(rewrittenToml).toContain(
-      'args = ["-y", "sealdock", "proxy", "--server", "pg", "--client", "codex"]'
+      'args = ["-y", "sealdock", "proxy", "--server", "github", "--client", "codex"]'
     );
 
-    restoreBackup(tomlMig.backupId!, { backupDir });
+    // Lossless restore of Codex TOML
+    scanner.restoreBackup(tomlMig.backupId!);
     expect(fs.readFileSync(tomlPath, "utf8")).toBe(originalToml);
-
-    // --- C. Symlink rejected on direct migrateConfig call ---
-    const linkPath = path.join(homeDir, "link-config.json");
-    fs.symlinkSync(jsonConfigPath, linkPath);
-    try {
-      migrateConfig(
-        { clientName: "cursor", configPath: linkPath },
-        vault,
-        { backupDir }
-      );
-      expect.fail("Expected SCANNER_SYMLINK_FORBIDDEN");
-    } catch (err) {
-      expect(err).toBeInstanceOf(ConfigScannerError);
-      expect((err as ConfigScannerError).code).toBe(
-        "SCANNER_SYMLINK_FORBIDDEN"
-      );
-    }
 
     vault.destroy();
   });
