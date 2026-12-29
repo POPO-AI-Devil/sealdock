@@ -286,8 +286,8 @@ args = ["-y", "sealdock", "proxy", "--server", "github", "--client", "codex"]
 - **接入手机端审批渠道（Telegram / 飞书 / 企微 / Bark / Slack / 签名 Webhook）**：
   1. 运行 `sealdock start`，使用 `~/.sealdock/keys/local-admin.token` 中的一次性令牌登录 `http://127.0.0.1:4318/login`。
   2. 进入 Web 控制台左侧「**通知渠道**」页签，点击「**配置通知渠道**」。
-  3. **免公网 IP 实时签批**：Telegram（出站 Long-Polling）与飞书（官方 WebSocket 长连接）无需配置公网域名或内网穿透，即可在手机端直接批准/拒绝高危 MCP 调用。
-  4. **安全 HTTPS 出站推送**：Bark（iOS）、企业微信、Slack 与自定义签名 Webhook 均强制 HTTPS 443 + DNS-Pinning 防 SSRF（拦截 `http://`、回环/私网地址与 3xx 重定向），渠道 Token 加密托管于本地保险箱；保存后点击「**测试推送**」验证连通性。
+  3. **免公网 IP 实时签批**：Telegram（出站 Long-Polling）无需配置公网域名或内网穿透，即可在手机端直接批准/拒绝高危 MCP 调用。
+  4. **安全 HTTPS 出站推送**：飞书（自定义机器人 Webhook 交互卡片）、Bark（iOS）、企业微信、Slack 与自定义签名 Webhook 均强制 HTTPS 443 + DNS-Pinning 防 SSRF（拦截 `http://`、回环/私网地址与 3xx 重定向），渠道凭证加密托管于本地存储；保存后点击「**测试推送**」验证连通性。
 
 ---
 

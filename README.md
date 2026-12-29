@@ -286,8 +286,8 @@ Replace `<slug>` with an enabled server slug registered in Sealdock, and `<your-
 - **Connect Mobile Approval Channels (Telegram / Feishu / WeCom / Bark / Slack / Signed Webhook)**:
   1. Run `sealdock start` and sign in at `http://127.0.0.1:4318/login` using the one-time local admin token (`~/.sealdock/keys/local-admin.token`).
   2. Open the **Channels** tab in the Web Console and click **Configure Channel**.
-  3. **Zero public IP required**: Telegram (outbound Long-Polling) and Feishu (official WebSocket long connection) let you approve/deny high-risk MCP calls from your phone with no port forwarding or public domain.
-  4. **Outbound HTTPS push**: Bark (iOS), WeCom, Slack, and custom Signed Webhooks enforce HTTPS `443` + DNS-pinned SSRF protection (blocking `http://`, loopback/private IPs, and redirects), with all channel tokens encrypted inside the local Vault. Click **Test Push** to verify delivery.
+  3. **Zero public IP interactive approvals**: Telegram (outbound Long-Polling via `TelegramApprovalAdapter`) lets you approve/deny high-risk MCP calls directly from your phone with no port forwarding or public domain.
+  4. **Outbound HTTPS push**: Feishu (custom-bot webhook interactive cards), Bark (iOS), WeCom, Slack, and custom Signed Webhooks enforce HTTPS `443` + DNS-pinned SSRF protection (blocking `http://`, loopback/private IPs, and redirects), with all channel credentials encrypted locally. Click **Test Push** to verify delivery.
 
 ---
 
