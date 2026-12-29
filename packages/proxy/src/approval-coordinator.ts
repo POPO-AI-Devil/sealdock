@@ -168,18 +168,44 @@ function mapApprovalRow(row: DbApprovalRow): ApprovalRecord {
   };
 }
 
+/**
+ * L4: Strictly validates stored metadata; returns null on corrupt JSON or missing
+ * boolean flags so `decide()` fails closed (forbidding `approve_15m`).
+ */
 function parseRedactedMetadata(
   rawJson: string
-): Partial<StoredRedactedArgsMetadata> {
+): StoredRedactedArgsMetadata | null {
   try {
     const parsed: unknown = JSON.parse(rawJson);
-    if (parsed && typeof parsed === "object") {
-      return parsed as Partial<StoredRedactedArgsMetadata>;
+    if (!parsed || typeof parsed !== "object") {
+      return null;
     }
+    const obj = parsed as Record<string, unknown>;
+    if (
+      typeof obj.allowApprove15m !== "boolean" ||
+      typeof obj.hasAnomalies !== "boolean"
+    ) {
+      return null;
+    }
+    return {
+      preview: typeof obj.preview === "string" ? obj.preview : "",
+      truncated: Boolean(obj.truncated),
+      originalByteLength:
+        typeof obj.originalByteLength === "number" ? obj.originalByteLength : 0,
+      escapedControlCount:
+        typeof obj.escapedControlCount === "number"
+          ? obj.escapedControlCount
+          : 0,
+      hasAnomalies: obj.hasAnomalies,
+      keyCollisions: Array.isArray(obj.keyCollisions)
+        ? obj.keyCollisions.filter((x): x is string => typeof x === "string")
+        : [],
+      allowApprove15m: obj.allowApprove15m,
+      scopeHash: typeof obj.scopeHash === "string" ? obj.scopeHash : "",
+    };
   } catch {
-    // Ignore malformed metadata and fall back to strict defaults
+    return null;
   }
-  return {};
 }
 
 function decisionToStatus(decision: ApprovalDecision): ApprovalStatus {
@@ -411,16 +437,20 @@ export class ApprovalCoordinator {
       );
 
     if (this.onEvent) {
-      this.onEvent({
-        type: "approval.created",
-        ts: nowMs,
-        approvalId,
-        agentId: params.agentId,
-        serverId: params.serverId,
-        toolName: params.toolName,
-        riskLevel: effectiveRiskLevel,
-        expiresAt,
-      });
+      try {
+        this.onEvent({
+          type: "approval.created",
+          ts: nowMs,
+          approvalId,
+          agentId: params.agentId,
+          serverId: params.serverId,
+          toolName: params.toolName,
+          riskLevel: effectiveRiskLevel,
+          expiresAt,
+        });
+      } catch {
+        // Never allow observer errors to disrupt approval lifecycle
+      }
     }
 
     return new Promise<ApprovalWaitResult>((resolve) => {
@@ -456,73 +486,82 @@ export class ApprovalCoordinator {
         resolve(result);
       };
 
-      this.waiters.set(approvalId, {
-        approvalId,
-        allowApprove15m,
-        scopeHash,
-        resolve: finish,
-        cleanup,
-      });
-
-      if (params.signal) {
-        params.signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      if (params.progressToken !== undefined && params.sendProgress) {
-        const sendProgress = params.sendProgress;
-        const progressToken = params.progressToken;
-        keepaliveTimer = setInterval(() => {
-          if (settled) return;
-          progressTick += 1;
-          const remainingSec = Math.max(
-            0,
-            Math.ceil((expiresAt - this.nowFn()) / 1000)
-          );
-          try {
-            sendProgress({
-              jsonrpc: "2.0",
-              method: "notifications/progress",
-              params: {
-                progressToken,
-                progress: progressTick,
-                total: totalTicks,
-                message: `Awaiting Sealdock human approval (${approvalId}, ${remainingSec}s remaining)`,
-              },
-            });
-          } catch {
-            // Do not crash keepalive loop if transport callback fails
-          }
-        }, keepaliveMs);
-        keepaliveTimer.unref?.();
-      }
-
-      expiryTimer = setTimeout(() => {
-        this.expireIfPending(approvalId);
-      }, ttlMs);
-      expiryTimer.unref?.();
-
-      // Dispatch external channel notification asynchronously; never fail-open if notifier throws
-      if (this.notifier) {
-        Promise.resolve(
-          this.notifier({
-            approvalId,
-            requestId: params.requestId,
-            agentId: params.agentId,
-            serverId: params.serverId,
-            serverSlug: params.serverSlug,
-            toolName: params.toolName,
-            riskLevel: effectiveRiskLevel,
-            argsPreview: safePreview,
-            argsSha256: sanitized.argsSha256,
-            reason: params.reason,
-            allowApprove15m,
-            hasAnomalies: sanitized.hasAnomalies,
-            expiresAt,
-            createdAt: nowMs,
-          })
-        ).catch(() => {
-          // Keep pending until expiry or web approval; never fail-open
+      try {
+        this.waiters.set(approvalId, {
+          approvalId,
+          allowApprove15m,
+          scopeHash,
+          resolve: finish,
+          cleanup,
         });
+
+        if (params.signal) {
+          params.signal.addEventListener("abort", onAbort, { once: true });
+        }
+
+        if (params.progressToken !== undefined && params.sendProgress) {
+          const sendProgress = params.sendProgress;
+          const progressToken = params.progressToken;
+          keepaliveTimer = setInterval(() => {
+            if (settled) return;
+            progressTick += 1;
+            const remainingSec = Math.max(
+              0,
+              Math.ceil((expiresAt - this.nowFn()) / 1000)
+            );
+            try {
+              sendProgress({
+                jsonrpc: "2.0",
+                method: "notifications/progress",
+                params: {
+                  progressToken,
+                  progress: progressTick,
+                  total: totalTicks,
+                  message: `Awaiting Sealdock human approval (${approvalId}, ${remainingSec}s remaining)`,
+                },
+              });
+            } catch {
+              // Do not crash keepalive loop if transport callback fails
+            }
+          }, keepaliveMs);
+          keepaliveTimer.unref?.();
+        }
+
+        expiryTimer = setTimeout(() => {
+          this.expireIfPending(approvalId);
+        }, ttlMs);
+        expiryTimer.unref?.();
+
+        // L1: Invoke notifier asynchronously via `.then()` so even a synchronous throw
+        // cannot reject the outer Promise executor or leak waiter/keepalive/pending state.
+        if (this.notifier) {
+          const notifier = this.notifier;
+          Promise.resolve()
+            .then(() =>
+              notifier({
+                approvalId,
+                requestId: params.requestId,
+                agentId: params.agentId,
+                serverId: params.serverId,
+                serverSlug: params.serverSlug,
+                toolName: params.toolName,
+                riskLevel: effectiveRiskLevel,
+                argsPreview: safePreview,
+                argsSha256: sanitized.argsSha256,
+                reason: params.reason,
+                allowApprove15m,
+                hasAnomalies: sanitized.hasAnomalies,
+                expiresAt,
+                createdAt: nowMs,
+              })
+            )
+            .catch(() => {
+              // Keep pending until web approval, cancellation, or TTL expiry; never fail-open
+            });
+        }
+      } catch {
+        // Fail-Closed cleanup if any unexpected synchronous setup failure occurs
+        this.cancel(approvalId, "system:setup_error", "system");
       }
     });
   }
@@ -606,12 +645,14 @@ export class ApprovalCoordinator {
         };
       }
 
+      // L4: Fail-Closed when stored metadata is missing or corrupted — approve_15m is forbidden
       const meta = parseRedactedMetadata(existing.args_redacted_json);
       const waiter = this.waiters.get(approvalId);
       const approve15mAllowed =
-        (waiter?.allowApprove15m ?? true) &&
-        meta.allowApprove15m !== false &&
-        meta.hasAnomalies !== true;
+        meta !== null &&
+        meta.allowApprove15m === true &&
+        meta.hasAnomalies === false &&
+        (waiter === undefined || waiter.allowApprove15m === true);
 
       if (decision === "approve_15m" && !approve15mAllowed) {
         return {
@@ -650,7 +691,8 @@ export class ApprovalCoordinator {
       if (decision === "approve_15m") {
         grantId = `grt_${crypto.randomBytes(12).toString("base64url")}`;
         const scopeHash =
-          waiter?.scopeHash ?? meta.scopeHash ?? existing.args_sha256;
+          waiter?.scopeHash ||
+          (meta?.scopeHash ? meta.scopeHash : existing.args_sha256);
         const grantExpiresAt = nowMs + this.ephemeralGrantTtlMs;
 
         this.db.sqlite
@@ -876,13 +918,17 @@ export class ApprovalCoordinator {
       }
     }
     if (this.onEvent) {
-      this.onEvent({
-        type: "approval.resolved",
-        ts: payload.decidedAt ?? this.nowFn(),
-        approvalId: payload.approvalId,
-        status: payload.status,
-        decidedChannel: payload.decidedChannel,
-      });
+      try {
+        this.onEvent({
+          type: "approval.resolved",
+          ts: payload.decidedAt ?? this.nowFn(),
+          approvalId: payload.approvalId,
+          status: payload.status,
+          decidedChannel: payload.decidedChannel,
+        });
+      } catch {
+        // Never allow observer errors to disrupt approval state
+      }
     }
   }
 }

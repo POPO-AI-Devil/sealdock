@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
 import type { Readable, Writable } from "node:stream";
 import {
+  DEFAULT_MAX_FRAME_BYTES,
   MCP_JSONRPC_ERROR_CODES,
   type JsonRpcRequest,
   type JsonRpcResponse,
   type McpProgressNotification,
 } from "./contracts.js";
-import { DEFAULT_IPC_MAX_MESSAGE_BYTES, type IpcClient } from "./ipc.js";
+import type { IpcClient } from "./ipc.js";
 
 export interface StdioBridgeOptions {
   ipcClient: IpcClient;
@@ -52,7 +53,7 @@ export class StdioBridge {
     this.serverSlug = options.serverSlug;
     this.input = options.input ?? process.stdin;
     this.output = options.output ?? process.stdout;
-    this.maxFrameBytes = options.maxFrameBytes ?? DEFAULT_IPC_MAX_MESSAGE_BYTES;
+    this.maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
   }
 
   public start(): void {
@@ -205,16 +206,16 @@ export class StdioBridge {
           });
         }
       })
-      .catch((err: unknown) => {
+      .catch(() => {
         if (rpcKey !== null) {
           this.inFlightByRpcId.delete(rpcKey);
+          // L3: Normalized transport error without leaking raw internal error strings or host paths
           this.writeJsonLine({
             jsonrpc: "2.0",
             id: request.id ?? null,
             error: {
               code: MCP_JSONRPC_ERROR_CODES.INTERNAL_ERROR,
-              message:
-                err instanceof Error ? err.message : "IPC bridge error.",
+              message: "IPC bridge transport error.",
             },
           });
         }

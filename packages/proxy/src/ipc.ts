@@ -8,14 +8,28 @@ import {
   enforcePosixModeAndOwner,
 } from "@sealdock/core";
 import {
+  DEFAULT_MAX_FRAME_BYTES,
   MCP_JSONRPC_ERROR_CODES,
   type JsonRpcRequest,
   type JsonRpcResponse,
   type McpProgressNotification,
 } from "./contracts.js";
 
-export const DEFAULT_IPC_MAX_MESSAGE_BYTES = 1024 * 1024; // 1 MiB
+export const DEFAULT_IPC_MAX_MESSAGE_BYTES = DEFAULT_MAX_FRAME_BYTES;
 export const IPC_ALLOWED_OPERATIONS = ["mcp:invoke", "mcp:cancel"] as const;
+
+/** M8: Strict MCP JSON-RPC method allowlist accepted over the IPC boundary. */
+export const IPC_ALLOWED_MCP_METHODS = [
+  "initialize",
+  "notifications/initialized",
+  "ping",
+  "tools/list",
+  "tools/call",
+] as const;
+
+export type AllowedIpcMcpMethod = (typeof IPC_ALLOWED_MCP_METHODS)[number];
+
+const AllowedMcpMethodSchema = z.enum(IPC_ALLOWED_MCP_METHODS);
 
 const IpcEnvelopeSchema = z.object({
   token: z.string().min(1),
@@ -24,7 +38,7 @@ const IpcEnvelopeSchema = z.object({
   payload: z.unknown().optional(),
 });
 
-const McpInvokePayloadSchema = z.object({
+const McpInvokePayloadBaseSchema = z.object({
   agentId: z.string().min(1).max(128),
   serverSlug: z.string().min(1).max(128),
   request: z.object({
@@ -73,11 +87,15 @@ function timingSafeTokenEqual(provided: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+/**
+ * M9: Validates socket path and parent directory on every startup:
+ * - Rejects symlinked parent directories and symlinked socket files
+ * - Enforces strict 0700 + current uid ownership on parent directory EVEN when it already exists
+ */
 function assertNoSymlinkSocketPath(socketPath: string): void {
   const resolved = path.resolve(socketPath);
   const parentDir = path.dirname(resolved);
 
-  // Check parent directory for symlink hijacking
   try {
     const parentStat = fs.lstatSync(parentDir);
     if (parentStat.isSymbolicLink()) {
@@ -95,11 +113,13 @@ function assertNoSymlinkSocketPath(socketPath: string): void {
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-      enforcePosixModeAndOwner(parentDir, 0o700);
     } else {
       throw err;
     }
   }
+
+  // Always enforce strict 0700 + owner check on parentDir (existing or newly created)
+  enforcePosixModeAndOwner(parentDir, 0o700);
 
   // Check socketPath itself
   try {
@@ -123,25 +143,62 @@ function assertNoSymlinkSocketPath(socketPath: string): void {
   }
 }
 
+/**
+ * M9: Probes an existing Unix socket before unlinking it to verify no active
+ * Sealdock daemon is currently listening on it.
+ */
+function probeActiveSocket(socketPath: string, timeoutMs = 250): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const done = (active: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      resolve(active);
+    };
+
+    const sock = net.createConnection(socketPath);
+    const timer = setTimeout(() => done(false), timeoutMs);
+    timer.unref?.();
+
+    sock.once("connect", () => done(true));
+    sock.once("error", () => done(false));
+  });
+}
+
 export interface IpcServerOptions {
   socketPath: string;
   /** Optional explicit token (for tests); defaults to random 256-bit ephemeral per-boot token */
   ephemeralToken?: string;
+  /**
+   * M7: Optional server-bound agentId. When set, the server ALWAYS uses this bound
+   * identity and ignores client-claimed `payload.agentId` (prevents spoofing / CB rotation).
+   */
+  boundAgentId?: string;
+  /**
+   * M7 (Stage 2 bridge binding): Optional per-bridge token -> bound agentId registry.
+   * When a client authenticates with a mapped token, its bound agentId overrides payload.agentId.
+   */
+  tokenAgentMap?: Record<string, string>;
   maxMessageBytes?: number;
   handler: McpInvokeHandler;
 }
 
 /**
  * Least-privilege Unix Domain Socket IPC Server for Sealdock Daemon.
- * - Rejects symlinks, enforces strict 0600 socket permissions
- * - Requires random ephemeral per-boot token verified in constant time
- * - Strictly enforces maxMessageBytes
- * - Exposes ONLY `mcp:invoke` (and `mcp:cancel` for in-flight requests):
+ * - Rejects symlinks, enforces strict 0700 parent dir & 0600 socket permissions
+ * - Probes existing socket before unlink so a second daemon cannot hijack an active socket
+ * - Requires random ephemeral per-boot token (or bound per-bridge token) verified in constant time
+ * - Strictly enforces maxMessageBytes and rejects duplicate in-flight requestIds
+ * - Exposes ONLY `mcp:invoke` (whitelisted MCP methods) and `mcp:cancel`:
  *   NEVER exposes approval decisions, vault secret reads, or policy mutations!
  */
 export class IpcServer {
   public readonly socketPath: string;
   public readonly ephemeralToken: string;
+  private readonly boundAgentId?: string;
+  private readonly tokenAgentEntries: Array<[string, string]>;
   private readonly maxMessageBytes: number;
   private readonly handler: McpInvokeHandler;
 
@@ -152,6 +209,10 @@ export class IpcServer {
     this.socketPath = path.resolve(options.socketPath);
     this.ephemeralToken =
       options.ephemeralToken ?? crypto.randomBytes(32).toString("base64url");
+    this.boundAgentId = options.boundAgentId;
+    this.tokenAgentEntries = options.tokenAgentMap
+      ? Object.entries(options.tokenAgentMap)
+      : [];
     this.maxMessageBytes =
       options.maxMessageBytes ?? DEFAULT_IPC_MAX_MESSAGE_BYTES;
     this.handler = options.handler;
@@ -162,10 +223,17 @@ export class IpcServer {
 
     assertNoSymlinkSocketPath(this.socketPath);
 
-    // Safely remove stale Unix socket file only if lstat confirmed it is a socket
+    // M9: Probe before unlinking so a live Daemon socket is never hijacked/deleted
     try {
       const st = fs.lstatSync(this.socketPath);
       if (st.isSocket()) {
+        const active = await probeActiveSocket(this.socketPath);
+        if (active) {
+          throw new SecurityConfigError(
+            "IPC_DAEMON_ALREADY_RUNNING",
+            `Refusing to unlink active IPC socket "${this.socketPath}": another Sealdock daemon is already listening.`
+          );
+        }
         fs.unlinkSync(this.socketPath);
       }
     } catch (err) {
@@ -222,6 +290,21 @@ export class IpcServer {
     } catch {
       // Already removed
     }
+  }
+
+  /** Authenticates token in constant time and returns optional server-bound agentId. */
+  private authenticateToken(
+    providedToken: string
+  ): { ok: true; boundAgentId: string | null } | { ok: false } {
+    if (timingSafeTokenEqual(providedToken, this.ephemeralToken)) {
+      return { ok: true, boundAgentId: this.boundAgentId ?? null };
+    }
+    for (const [token, agentId] of this.tokenAgentEntries) {
+      if (timingSafeTokenEqual(providedToken, token)) {
+        return { ok: true, boundAgentId: agentId };
+      }
+    }
+    return { ok: false };
   }
 
   private handleConnection(socket: net.Socket): void {
@@ -323,8 +406,9 @@ export class IpcServer {
 
     const { token, requestId, op, payload } = envRes.data;
 
-    // Constant-time ephemeral boot token check
-    if (!timingSafeTokenEqual(token, this.ephemeralToken)) {
+    // Constant-time ephemeral / per-bridge token verification
+    const auth = this.authenticateToken(token);
+    if (!auth.ok) {
       writeFrame({
         type: "error",
         requestId,
@@ -362,7 +446,18 @@ export class IpcServer {
       return;
     }
 
-    const payloadRes = McpInvokePayloadSchema.safeParse(payload);
+    // L2: Reject duplicate in-flight requestId on the same connection without clobbering existing controller
+    if (inFlight.has(requestId)) {
+      writeFrame({
+        type: "error",
+        requestId,
+        code: MCP_JSONRPC_ERROR_CODES.INVALID_REQUEST,
+        message: "Duplicate in-flight IPC requestId rejected.",
+      });
+      return;
+    }
+
+    const payloadRes = McpInvokePayloadBaseSchema.safeParse(payload);
     if (!payloadRes.success) {
       writeFrame({
         type: "error",
@@ -373,28 +468,51 @@ export class IpcServer {
       return;
     }
 
+    // M8: Enforce strict MCP JSON-RPC method allowlist
+    const methodCheck = AllowedMcpMethodSchema.safeParse(
+      payloadRes.data.request.method
+    );
+    if (!methodCheck.success) {
+      writeFrame({
+        type: "error",
+        requestId,
+        code: MCP_JSONRPC_ERROR_CODES.IPC_FORBIDDEN_CAPABILITY,
+        message: `MCP method "${payloadRes.data.request.method}" is not permitted over IPC.`,
+      });
+      return;
+    }
+
     const controller = new AbortController();
     inFlight.set(requestId, controller);
 
-    const { agentId, serverSlug, request } = payloadRes.data;
-    Promise.resolve(
-      this.handler({
-        requestId,
-        agentId,
-        serverSlug,
-        request,
-        signal: controller.signal,
-        sendProgress: (notification) => {
-          writeFrame({ type: "progress", requestId, notification });
-        },
-      })
-    )
+    const { serverSlug, request } = payloadRes.data;
+    // M7: Server-bound agentId takes strict precedence over client-claimed payload.agentId
+    const effectiveAgentId = auth.boundAgentId ?? payloadRes.data.agentId;
+
+    Promise.resolve()
+      .then(() =>
+        this.handler({
+          requestId,
+          agentId: effectiveAgentId,
+          serverSlug,
+          request,
+          signal: controller.signal,
+          sendProgress: (notification) => {
+            writeFrame({ type: "progress", requestId, notification });
+          },
+        })
+      )
       .then((response) => {
-        inFlight.delete(requestId);
+        if (inFlight.get(requestId) === controller) {
+          inFlight.delete(requestId);
+        }
         writeFrame({ type: "result", requestId, response });
       })
-      .catch((err: unknown) => {
-        inFlight.delete(requestId);
+      .catch(() => {
+        if (inFlight.get(requestId) === controller) {
+          inFlight.delete(requestId);
+        }
+        // L3: Never echo raw internal error messages (may contain secrets or host paths)
         writeFrame({
           type: "result",
           requestId,
@@ -403,8 +521,7 @@ export class IpcServer {
             id: request.id ?? null,
             error: {
               code: MCP_JSONRPC_ERROR_CODES.INTERNAL_ERROR,
-              message:
-                err instanceof Error ? err.message : "IPC invocation failed.",
+              message: "IPC invocation failed.",
             },
           },
         });
@@ -471,13 +588,27 @@ export class IpcClient {
     signal?: AbortSignal;
     onProgress?: (notification: McpProgressNotification) => void;
   }): Promise<JsonRpcResponse> {
-    // Never connect through a symlink
+    // M9: Refuse symlink, non-socket, foreign-owner, or group/world-accessible sockets
     const st = fs.lstatSync(this.socketPath);
     if (st.isSymbolicLink() || !st.isSocket()) {
       throw new SecurityConfigError(
         "IPC_SYMLINK_FORBIDDEN",
         "Refusing to connect to non-socket or symlinked IPC path."
       );
+    }
+    if (process.platform !== "win32") {
+      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+        throw new SecurityConfigError(
+          "UNTRUSTED_IPC_SOCKET_OWNER",
+          `Refusing to connect to IPC socket owned by uid ${st.uid} (expected ${process.getuid()}).`
+        );
+      }
+      if ((st.mode & 0o077) !== 0) {
+        throw new SecurityConfigError(
+          "INSECURE_IPC_SOCKET_PERMISSIONS",
+          `Refusing to connect to IPC socket with permissive mode 0${(st.mode & 0o777).toString(8)}.`
+        );
+      }
     }
 
     const frameStr = JSON.stringify({

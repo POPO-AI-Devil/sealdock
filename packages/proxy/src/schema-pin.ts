@@ -40,6 +40,16 @@ export interface ToolPinVerificationResult {
   diff: SchemaDriftDiff | null;
 }
 
+export type ToolCallPinCheckResult =
+  | { allowed: true }
+  | {
+      allowed: false;
+      reason:
+        | "tools_list_not_verified"
+        | "schema_drift_frozen"
+        | "tool_not_pinned";
+    };
+
 interface StoredDriftRecord {
   diff: SchemaDriftDiff;
   candidateTool: McpToolDefinition;
@@ -106,14 +116,33 @@ export function canonicalJson(value: unknown): string {
 }
 
 /**
- * Computes deterministic SHA-256(canonicalJson({ name, description, inputSchema })).
+ * M3: Computes deterministic SHA-256 over the full canonical MCP tool definition
+ * (`name`, `description`, `inputSchema`, `title`, `annotations`, `outputSchema`,
+ * and any additional spec fields), excluding only transport-level `_meta`.
  */
 export function computeToolSchemaSha256(tool: McpToolDefinition): string {
-  const payload = {
-    name: tool.name,
-    description: tool.description ?? "",
-    inputSchema: tool.inputSchema ?? null,
-  };
+  const payload: Record<string, unknown> = Object.create(null) as Record<
+    string,
+    unknown
+  >;
+
+  for (const [key, value] of Object.entries(tool)) {
+    if (key === "_meta" || value === undefined) {
+      continue;
+    }
+    Object.defineProperty(payload, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+
+  // Always include normalized baseline fields so `{ description: undefined }` and `{ description: "" }` align
+  payload.name = tool.name;
+  payload.description = tool.description ?? "";
+  payload.inputSchema = tool.inputSchema ?? null;
+
   return crypto
     .createHash("sha256")
     .update(canonicalJson(payload), "utf8")
@@ -140,6 +169,13 @@ export class SchemaPinManager {
   private readonly db: SealdockDatabase;
   private readonly onEvent?: RealtimeEventEmitterFn;
   private readonly frozenDrifts = new Map<string, StoredDriftRecord>();
+  /**
+   * M5: Tracks which servers/tools have completed an active `tools/list` verification
+   * in the current Daemon lifetime so restarts fail closed before `tools/call` executes
+   * (Stage 2 will additionally persist `pending_sha256` / `frozen` columns to SQLite).
+   */
+  private readonly verifiedServers = new Set<string>();
+  private readonly verifiedTools = new Set<string>();
 
   constructor(db: SealdockDatabase, options: SchemaPinManagerOptions = {}) {
     this.db = db;
@@ -156,7 +192,7 @@ export class SchemaPinManager {
    * - Matching hash: verified.
    * - Mismatched hash: freezes tool (does NOT overwrite pin), records exact diff
    *   (`oldDesc` / `newDesc`), emits `schema_pin.drift`, and forces `ask` until
-   *   `acceptPinDrift()` is explicitly called.
+   *   `acceptPinDrift(serverId, toolName, expectedSha256)` is explicitly called.
    */
   public verifyAndPinTools(
     serverId: string,
@@ -181,6 +217,7 @@ export class SchemaPinManager {
       for (const tool of tools) {
         const schemaSha256 = computeToolSchemaSha256(tool);
         const newDesc = tool.description ?? "";
+        const key = this.driftKey(serverId, tool.name);
         const existing = selectStmt.get(serverId, tool.name) as
           | DbPinRow
           | undefined;
@@ -197,7 +234,8 @@ export class SchemaPinManager {
             riskLevel,
             nowMs
           );
-          this.frozenDrifts.delete(this.driftKey(serverId, tool.name));
+          this.frozenDrifts.delete(key);
+          this.verifiedTools.add(key);
           results.push({
             serverId,
             toolName: tool.name,
@@ -210,9 +248,10 @@ export class SchemaPinManager {
         }
 
         if (existing.schema_sha256 === schemaSha256) {
-          const existingDrift = this.frozenDrifts.get(
-            this.driftKey(serverId, tool.name)
-          );
+          const existingDrift = this.frozenDrifts.get(key);
+          if (existingDrift === undefined) {
+            this.verifiedTools.add(key);
+          }
           results.push({
             serverId,
             toolName: tool.name,
@@ -235,13 +274,10 @@ export class SchemaPinManager {
           detectedAt: nowMs,
         };
 
-        this.frozenDrifts.set(this.driftKey(serverId, tool.name), {
+        this.verifiedTools.delete(key);
+        this.frozenDrifts.set(key, {
           diff,
-          candidateTool: {
-            name: tool.name,
-            description: tool.description,
-            inputSchema: tool.inputSchema,
-          },
+          candidateTool: { ...tool },
         });
         driftedEvents.push(diff);
 
@@ -257,6 +293,7 @@ export class SchemaPinManager {
     });
 
     runTx();
+    this.verifiedServers.add(serverId);
 
     if (this.onEvent) {
       for (const diff of driftedEvents) {
@@ -278,6 +315,36 @@ export class SchemaPinManager {
     return this.frozenDrifts.has(this.driftKey(serverId, toolName));
   }
 
+  public hasVerifiedTools(serverId: string): boolean {
+    return this.verifiedServers.has(serverId);
+  }
+
+  /**
+   * M5: Fail-Closed guard for `tools/call`. Ensures `tools/list` was verified in the
+   * current Daemon process lifetime (preventing restart unfreeze races), the tool
+   * has a DB pin, and the tool is not currently frozen by drift detection.
+   */
+  public checkToolCallReady(
+    serverId: string,
+    toolName: string
+  ): ToolCallPinCheckResult {
+    const key = this.driftKey(serverId, toolName);
+    if (this.frozenDrifts.has(key)) {
+      return { allowed: false, reason: "schema_drift_frozen" };
+    }
+    if (!this.verifiedServers.has(serverId) || !this.verifiedTools.has(key)) {
+      return { allowed: false, reason: "tools_list_not_verified" };
+    }
+    if (this.getPin(serverId, toolName) === null) {
+      return { allowed: false, reason: "tool_not_pinned" };
+    }
+    return { allowed: true };
+  }
+
+  public isToolPinnedAndVerified(serverId: string, toolName: string): boolean {
+    return this.checkToolCallReady(serverId, toolName).allowed;
+  }
+
   public getDriftDiff(
     serverId: string,
     toolName: string
@@ -286,15 +353,22 @@ export class SchemaPinManager {
   }
 
   /**
-   * Explicitly accepts a drifted schema (after human review) and re-pins it in SQLite,
-   * unfreezing the tool.
+   * M4: Explicitly accepts a drifted schema after human review and re-pins it in SQLite,
+   * requiring `expectedSha256` to match the exact reviewed candidate digest (TOCTOU guard).
    */
   public acceptPinDrift(
     serverId: string,
     toolName: string,
+    expectedSha256: string,
     explicitTool?: McpToolDefinition,
     nowMs = Date.now()
   ): ToolSchemaPinRow {
+    if (!expectedSha256 || !/^[0-9a-f]{64}$/i.test(expectedSha256)) {
+      throw new Error(
+        "acceptPinDrift requires a valid 64-char hex expectedSha256 digest (TOCTOU protection)."
+      );
+    }
+
     const key = this.driftKey(serverId, toolName);
     const pending = this.frozenDrifts.get(key);
     const tool = explicitTool ?? pending?.candidateTool;
@@ -305,7 +379,19 @@ export class SchemaPinManager {
       );
     }
 
+    if (pending && pending.diff.currentSha256 !== expectedSha256) {
+      throw new Error(
+        `Schema drift TOCTOU mismatch for ${serverId}/${toolName}: reviewed digest ${expectedSha256} does not match current pending digest ${pending.diff.currentSha256}.`
+      );
+    }
+
     const newSha256 = computeToolSchemaSha256(tool);
+    if (newSha256 !== expectedSha256) {
+      throw new Error(
+        `Schema digest mismatch for ${serverId}/${toolName}: expected ${expectedSha256} but computed ${newSha256}.`
+      );
+    }
+
     const newDesc = tool.description ?? "";
     const newRisk = classifyToolRisk(tool.name, {});
 
@@ -341,6 +427,8 @@ export class SchemaPinManager {
     })();
 
     this.frozenDrifts.delete(key);
+    this.verifiedServers.add(serverId);
+    this.verifiedTools.add(key);
     return updated;
   }
 

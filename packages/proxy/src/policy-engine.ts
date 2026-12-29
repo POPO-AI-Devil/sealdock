@@ -1,6 +1,8 @@
+import path from "node:path";
+import { z } from "zod";
 import {
+  DEFAULT_MAX_ARGS_DEPTH,
   PolicyActionSchema,
-  PolicyArgGuardSchema,
   sanitizeApprovalArgs,
   type PolicyAction,
   type PolicyArgGuard,
@@ -99,6 +101,20 @@ interface EphemeralGrantRow {
 }
 
 export const DEFAULT_APPROVAL_TTL_SEC = 120;
+export const MAX_ARG_REGEX_SAMPLE_CHARS = 1024;
+const MAX_URL_DECODE_PASSES = 4;
+
+/**
+ * Local strict schema for `arg_guard_json` (rejects unknown/typo keys such as `sql_mode`).
+ * Stage 2 will also tighten `PolicyArgGuardSchema` in `@sealdock/core`.
+ */
+const StrictPolicyArgGuardSchema = z
+  .object({
+    sqlMode: z.enum(["read_only", "write_or_ddl"]).optional(),
+    pathDenyPatterns: z.array(z.string()).optional(),
+    argRegexDeny: z.array(z.string()).optional(),
+  })
+  .strict();
 
 const RISK_RANK: Record<RiskLevel, number> = {
   L1_READ: 1,
@@ -198,12 +214,85 @@ const SQL_FORBIDDEN_KEYWORDS = new Set([
   "KILL",
 ]);
 
+const SQL_DANGEROUS_FUNCTION_EXACT = new Set([
+  "pg_ls_dir",
+  "pg_stat_file",
+  "pg_terminate_backend",
+  "pg_cancel_backend",
+  "pg_reload_conf",
+  "pg_rotate_logfile",
+  "pg_switch_wal",
+  "pg_create_restore_point",
+  "pg_drop_replication_slot",
+  "pg_create_logical_replication_slot",
+  "pg_create_physical_replication_slot",
+  "pg_replication_slot_advance",
+  "pg_export_snapshot",
+  "pg_file_write",
+  "pg_file_unlink",
+  "pg_file_rename",
+  "set_config",
+  "setval",
+  "nextval",
+  "currval",
+  "load_file",
+  "sleep",
+  "benchmark",
+  "sys_exec",
+  "sys_eval",
+  "query_to_xml",
+  "query_to_xml_and_xmlschema",
+  "table_to_xml",
+  "database_to_xml",
+  "cursor_to_xml",
+  "into_outfile",
+  "copy_to",
+  "copy_from",
+  "load_extension",
+  "sqlite_load_extension",
+  "fts3_tokenizer",
+  "eval",
+  "system",
+  "shell",
+  "exec",
+  "execute",
+  "get_lock",
+  "release_lock",
+]);
+
+const SQL_DANGEROUS_FUNCTION_PREFIXES: readonly string[] = [
+  "pg_sleep",
+  "lo_",
+  "dblink",
+  "pg_read_",
+  "pg_advisory",
+  "pg_largeobject",
+  "xp_",
+  "sp_",
+  "sys_",
+];
+
+function isDangerousSqlFunction(rawName: string): boolean {
+  const lower = rawName.toLowerCase();
+  if (SQL_DANGEROUS_FUNCTION_EXACT.has(lower)) {
+    return true;
+  }
+  for (const prefix of SQL_DANGEROUS_FUNCTION_PREFIXES) {
+    if (lower.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const ALWAYS_SQL_ARG_KEY_RE = /^(sql|statement|stmt|sql_query|raw_sql)$/i;
 const MAYBE_SQL_ARG_KEY_RE = /^query$/i;
 const SQL_STATEMENT_START_RE =
   /^\s*(?:--|#|\/\*|(?:SELECT|WITH|INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|ATTACH|DETACH|EXEC|EXECUTE|MERGE|REPLACE|PRAGMA|EXPLAIN|CALL|VACUUM)\b)/i;
 const SQL_TOOL_NAME_RE =
   /(sql|query|postgres|pg_|mysql|mariadb|sqlite|duckdb|clickhouse|snowflake|bigquery|database|db_)/i;
+
+type SqlTokenType = "word" | "ident" | "semicolon" | "lparen" | "other";
 
 export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
   const trimmed = rawSql.trim();
@@ -223,8 +312,18 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
   let hasMultiStatement = false;
   let hasCommentBypass = false;
 
-  const tokens: Array<{ type: "word" | "semicolon" | "other"; value: string }> =
-    [];
+  const pushReason = (r: string) => {
+    if (!reasons.includes(r)) {
+      reasons.push(r);
+    }
+  };
+  const pushKeyword = (k: string) => {
+    if (!detectedKeywords.includes(k)) {
+      detectedKeywords.push(k);
+    }
+  };
+
+  const tokens: Array<{ type: SqlTokenType; value: string }> = [];
 
   let i = 0;
   const len = trimmed.length;
@@ -241,7 +340,7 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
     // Block comment /* ... */ — strictly rejected as potential comment bypass
     if (ch === "/" && next === "*") {
       hasCommentBypass = true;
-      reasons.push("sql_block_comment_rejected");
+      pushReason("sql_block_comment_rejected");
       const closeIdx = trimmed.indexOf("*/", i + 2);
       if (closeIdx === -1) {
         break;
@@ -253,7 +352,7 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
     // Line comment -- ... or # ...
     if ((ch === "-" && next === "-") || ch === "#") {
       hasCommentBypass = true;
-      reasons.push("sql_line_comment_rejected");
+      pushReason("sql_line_comment_rejected");
       const nlIdx = trimmed.indexOf("\n", i + 1);
       if (nlIdx === -1) {
         break;
@@ -262,13 +361,16 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
       continue;
     }
 
-    // Single-quoted string literal
+    // Single-quoted string literal (C1: fail-closed on ANY backslash inside string due to
+    // Postgres/SQLite standard_conforming_strings vs MySQL escape semantics divergence)
     if (ch === "'") {
       i += 1;
       let closed = false;
       while (i < len) {
-        if (trimmed[i] === "\\" && i + 1 < len) {
-          i += 2;
+        if (trimmed[i] === "\\") {
+          pushReason("sql_backslash_in_string_ambiguous");
+          // Do NOT skip the next character: under standard SQL (Postgres/SQLite), `\'` ends the string.
+          i += 1;
           continue;
         }
         if (trimmed[i] === "'") {
@@ -283,20 +385,22 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
         i += 1;
       }
       if (!closed) {
-        reasons.push("sql_unterminated_string");
+        pushReason("sql_unterminated_string");
       }
       tokens.push({ type: "other", value: "STRING" });
       continue;
     }
 
-    // Double-quoted or backtick identifier
+    // Double-quoted or backtick identifier (preserve identifier value to catch quoted dangerous functions)
     if (ch === '"' || ch === "`") {
       const quote = ch;
       i += 1;
       let closed = false;
+      let identValue = "";
       while (i < len) {
         if (trimmed[i] === quote) {
           if (i + 1 < len && trimmed[i + 1] === quote) {
+            identValue += quote;
             i += 2;
             continue;
           }
@@ -304,12 +408,13 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
           closed = true;
           break;
         }
+        identValue += trimmed[i]!;
         i += 1;
       }
       if (!closed) {
-        reasons.push("sql_unterminated_identifier");
+        pushReason("sql_unterminated_identifier");
       }
-      tokens.push({ type: "other", value: "IDENT" });
+      tokens.push({ type: "ident", value: identValue });
       continue;
     }
 
@@ -319,7 +424,7 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
       if (tagMatch) {
         const tag = tagMatch[0];
         const endIdx = trimmed.indexOf(tag, i + tag.length);
-        reasons.push("sql_dollar_quote_rejected");
+        pushReason("sql_dollar_quote_rejected");
         if (endIdx === -1) {
           break;
         }
@@ -336,6 +441,13 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
       continue;
     }
 
+    // Left parenthesis (used for H1 dangerous function call detection)
+    if (ch === "(") {
+      tokens.push({ type: "lparen", value: "(" });
+      i += 1;
+      continue;
+    }
+
     // Identifier / Keyword
     if (/[A-Za-z_]/.test(ch)) {
       const start = i;
@@ -346,9 +458,7 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
       const word = trimmed.slice(start, i).toUpperCase();
       tokens.push({ type: "word", value: word });
       if (SQL_FORBIDDEN_KEYWORDS.has(word)) {
-        if (!detectedKeywords.includes(word)) {
-          detectedKeywords.push(word);
-        }
+        pushKeyword(word);
       }
       continue;
     }
@@ -356,6 +466,22 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
     // Any other operator/number/punctuation
     tokens.push({ type: "other", value: ch });
     i += 1;
+  }
+
+  // H1: Detect dangerous side-effect functions (identifier followed immediately by `(`).
+  // Naturally handles schema-qualified calls like `pg_catalog.pg_sleep(10)` and quoted `"pg_sleep"(10)`.
+  for (let idx = 0; idx < tokens.length - 1; idx++) {
+    const tok = tokens[idx]!;
+    const nextTok = tokens[idx + 1]!;
+    if (
+      (tok.type === "word" || tok.type === "ident") &&
+      nextTok.type === "lparen" &&
+      isDangerousSqlFunction(tok.value)
+    ) {
+      const fnName = tok.value.toLowerCase();
+      pushReason(`sql_dangerous_function:${fnName}`);
+      pushKeyword(tok.value.toUpperCase());
+    }
   }
 
   // Reject stacked statements: any semicolon followed by another token, or >1 semicolons
@@ -371,11 +497,11 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
       semicolonIndices[0]! < tokens.length - 1)
   ) {
     hasMultiStatement = true;
-    reasons.push("sql_multi_statement_stacked");
+    pushReason("sql_multi_statement_stacked");
   }
 
   if (detectedKeywords.length > 0) {
-    reasons.push(`sql_forbidden_keywords:${detectedKeywords.join(",")}`);
+    pushReason(`sql_forbidden_keywords:${detectedKeywords.join(",")}`);
   }
 
   const firstToken = tokens[0];
@@ -387,7 +513,7 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
     tokens.some((t) => t.type === "word" && t.value === "SELECT");
 
   if (!startsWithSelect && !startsWithReadOnlyCte) {
-    reasons.push("sql_not_select_statement");
+    pushReason("sql_not_select_statement");
   }
 
   const isStrictlyReadOnly =
@@ -410,12 +536,18 @@ export function analyzeSqlStatement(rawSql: string): SqlAnalysisResult {
 function extractSqlCandidates(
   toolName: string,
   args: unknown
-): string[] {
+): { candidates: string[]; depthExceeded: boolean; isSqlTool: boolean } {
   const candidates: string[] = [];
   const isSqlTool = SQL_TOOL_NAME_RE.test(toolName);
+  let depthExceeded = false;
 
   const walk = (value: unknown, keyName: string | null, depth: number) => {
-    if (depth > 8 || value === null || value === undefined) return;
+    if (value === null || value === undefined) return;
+    // M1: Align depth limit with @sealdock/core DEFAULT_MAX_ARGS_DEPTH (12)
+    if (depth > DEFAULT_MAX_ARGS_DEPTH) {
+      depthExceeded = true;
+      return;
+    }
     if (typeof value === "string") {
       if (keyName && ALWAYS_SQL_ARG_KEY_RE.test(keyName)) {
         candidates.push(value);
@@ -449,11 +581,27 @@ function extractSqlCandidates(
   };
 
   walk(args, null, 0);
-  return candidates;
+  return { candidates, depthExceeded, isSqlTool };
 }
 
 function analyzeToolSqlArgs(toolName: string, args: unknown): SqlAnalysisResult {
-  const candidates = extractSqlCandidates(toolName, args);
+  const { candidates, depthExceeded, isSqlTool } = extractSqlCandidates(
+    toolName,
+    args
+  );
+
+  // M1: Fail-Closed when SQL-like tool arguments exceed max nesting depth
+  if (depthExceeded && isSqlTool) {
+    return {
+      present: true,
+      classification: "write_or_ddl",
+      reasons: ["sql_args_max_depth_exceeded"],
+      hasMultiStatement: false,
+      hasCommentBypass: false,
+      detectedKeywords: [],
+    };
+  }
+
   if (candidates.length === 0) {
     return {
       present: false,
@@ -493,7 +641,7 @@ function analyzeToolSqlArgs(toolName: string, args: unknown): SqlAnalysisResult 
 }
 
 // ---------------------------------------------------------------------------
-// Sensitive Path & Dangerous Argument Guard
+// Sensitive Path & Dangerous Argument Guard (M2: iterative decode + normalize)
 // ---------------------------------------------------------------------------
 
 interface NamedPattern {
@@ -502,33 +650,91 @@ interface NamedPattern {
 }
 
 const BUILTIN_SENSITIVE_PATH_PATTERNS: readonly NamedPattern[] = [
-  { name: "ssh_dir", regex: /(?:^|[/\\~])\.ssh(?:$|[/\\])/i },
-  { name: "aws_dir", regex: /(?:^|[/\\~])\.aws(?:$|[/\\])/i },
+  { name: "ssh_dir", regex: /(?:^|[/\\~\s:=])\.ssh(?:$|[/\\\s"'`])/i },
+  { name: "aws_dir", regex: /(?:^|[/\\~\s:=])\.aws(?:$|[/\\\s"'`])/i },
   {
     name: "dotenv_file",
-    regex: /(?:^|[/\\])\.env(?:\.[a-z0-9._-]+)?(?:$|[\s"'`])/i,
+    regex: /(?:^|[/\\\s:=])\.env(?:\.[a-z0-9._-]+)?(?:$|[\s"'`?#])/i,
   },
-  { name: "gnupg_dir", regex: /(?:^|[/\\~])\.gnupg(?:$|[/\\])/i },
-  { name: "kube_config", regex: /(?:^|[/\\~])\.kube[/\\]config(?:$|[\s"'`])/i },
-  { name: "etc_shadow", regex: /(?:^|[/\\])etc[/\\]shadow(?:$|[\s"'`])/i },
+  { name: "gnupg_dir", regex: /(?:^|[/\\~\s:=])\.gnupg(?:$|[/\\\s"'`])/i },
+  {
+    name: "kube_config",
+    regex: /(?:^|[/\\~\s:=])\.kube[/\\]config(?:$|[\s"'`])/i,
+  },
+  {
+    name: "etc_shadow",
+    regex: /(?:^|[/\\\s:=])etc[/\\]shadow(?:$|[\s"'`])/i,
+  },
   {
     name: "sealdock_keys",
-    regex: /(?:^|[/\\~])\.sealdock[/\\]keys(?:$|[/\\])/i,
+    regex: /(?:^|[/\\~\s:=])\.sealdock[/\\]keys(?:$|[/\\\s"'`])/i,
   },
   {
     name: "master_key_file",
-    regex: /(?:^|[/\\])(?:master|session)\.key(?:$|[\s"'`])/i,
+    regex: /(?:^|[/\\\s:=])(?:master|session)\.key(?:$|[\s"'`])/i,
   },
 ];
 
-function normalizeCandidatePathString(raw: string): string {
-  let decoded = raw;
-  try {
-    decoded = decodeURIComponent(raw);
-  } catch {
-    decoded = raw;
+function decodeIterativeUriComponent(raw: string): string {
+  let current = raw;
+  for (let pass = 0; pass < MAX_URL_DECODE_PASSES; pass++) {
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      // Fallback: decode well-formed %XX sequences individually when string has stray '%'
+      next = current.replace(/%[0-9a-fA-F]{2}/g, (seq) => {
+        try {
+          return decodeURIComponent(seq);
+        } catch {
+          return seq;
+        }
+      });
+    }
+    if (next === current) {
+      break;
+    }
+    current = next;
   }
-  return decoded.replace(/\\/g, "/");
+  return current;
+}
+
+function normalizePosixPathToken(raw: string): string {
+  const slashed = raw.replace(/\\/g, "/");
+  // Collapse multiple consecutive slashes without breaking scheme://
+  const collapsed = slashed.replace(/([^:])\/{2,}/g, "$1/").replace(/^\/{2,}/, "/");
+  return path.posix.normalize(collapsed);
+}
+
+function expandNormalizedCandidates(raw: string): string[] {
+  const decoded = decodeIterativeUriComponent(raw);
+  const out = new Set<string>([raw, decoded]);
+
+  const addNormalized = (token: string) => {
+    const trimmed = token.replace(/^["'`]+|["'`]+$/g, "");
+    if (!trimmed) return;
+    out.add(trimmed);
+    const norm = normalizePosixPathToken(trimmed);
+    out.add(norm);
+    // Split on `:` and `=` for shell forms like `scp host:.ssh/id_rsa` or `FILE=/etc//shadow`
+    for (const sep of [":", "="]) {
+      const idx = trimmed.indexOf(sep);
+      if (idx >= 0 && idx < trimmed.length - 1) {
+        const rhs = trimmed.slice(idx + 1).replace(/^["'`]+|["'`]+$/g, "");
+        if (rhs) {
+          out.add(rhs);
+          out.add(normalizePosixPathToken(rhs));
+        }
+      }
+    }
+  };
+
+  addNormalized(decoded);
+  for (const part of decoded.split(/\s+/)) {
+    if (part) addNormalized(part);
+  }
+
+  return Array.from(out);
 }
 
 function collectStringLeaves(
@@ -537,7 +743,9 @@ function collectStringLeaves(
   depth = 0,
   out: Array<{ fieldPath: string; value: string }> = []
 ): Array<{ fieldPath: string; value: string }> {
-  if (depth > 12 || value === null || value === undefined) return out;
+  if (depth > DEFAULT_MAX_ARGS_DEPTH || value === null || value === undefined) {
+    return out;
+  }
   if (typeof value === "string") {
     out.push({ fieldPath: prefix || "$", value });
     return out;
@@ -562,8 +770,8 @@ export function detectSensitivePaths(args: unknown): SensitivePathMatch[] {
   const matches: SensitivePathMatch[] = [];
 
   for (const leaf of leaves) {
-    const normalized = normalizeCandidatePathString(leaf.value);
-    for (const candidate of [leaf.value, normalized]) {
+    const candidates = expandNormalizedCandidates(leaf.value);
+    for (const candidate of candidates) {
       for (const pat of BUILTIN_SENSITIVE_PATH_PATTERNS) {
         if (pat.regex.test(candidate)) {
           if (
@@ -582,20 +790,27 @@ export function detectSensitivePaths(args: unknown): SensitivePathMatch[] {
 }
 
 // ---------------------------------------------------------------------------
-// 4-Level Tool Risk Classifier
+// 4-Level Tool Risk Classifier (M6: camelCase split + merge->L3, send/email/webhook->L4)
 // ---------------------------------------------------------------------------
 
 const L4_EXEC_TOOL_RE =
-  /(^|[_\-.:/])(exec|execute|shell|bash|sh|zsh|cmd|powershell|eval|spawn|terminal|run_command|run_shell|run_script|system|sudo|ssh)($|[_\-.:/])/i;
+  /(^|[_\-.:/])(exec|execute|shell|bash|sh|zsh|cmd|powershell|eval|spawn|terminal|run_command|run_shell|run_script|system|sudo|ssh|send|email|webhook)($|[_\-.:/])/i;
 
 const L3_DESTRUCTIVE_TOOL_RE =
-  /(^|[_\-.:/])(delete|remove|rm|rmdir|unlink|drop|truncate|destroy|purge|wipe|reset|kill|revoke|format|overwrite|force_push|transfer|payment|refund|charge|deploy|publish|chmod|chown)($|[_\-.:/])/i;
+  /(^|[_\-.:/])(delete|remove|rm|rmdir|unlink|drop|truncate|destroy|purge|wipe|reset|kill|revoke|format|overwrite|force_push|merge|transfer|payment|refund|charge|deploy|publish|chmod|chown)($|[_\-.:/])/i;
 
 const L2_WRITE_TOOL_RE =
-  /(^|[_\-.:/])(write|create|update|edit|patch|put|post|insert|add|set|modify|append|save|upload|send|email|message|notify|commit|push|merge|mkdir|move|mv|rename|copy|cp)($|[_\-.:/])/i;
+  /(^|[_\-.:/])(write|create|update|edit|patch|put|post|insert|add|set|modify|append|save|upload|message|notify|commit|push|mkdir|move|mv|rename|copy|cp)($|[_\-.:/])/i;
 
 const L1_READ_TOOL_RE =
   /(^|[_\-.:/])(read|get|list|search|find|fetch|view|show|describe|inspect|stat|count|check|status|ping|health|query|select|lookup|resolve|whoami|info)($|[_\-.:/])/i;
+
+function normalizeToolNameForRisk(toolName: string): string {
+  return toolName
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase();
+}
 
 export function classifyToolRisk(
   toolName: string,
@@ -618,14 +833,16 @@ export function classifyToolRisk(
   const sensitivePaths =
     options.sensitivePathMatches ?? detectSensitivePaths(args);
 
+  const normalizedName = normalizeToolNameForRisk(toolName);
+
   let risk: RiskLevel;
-  if (L4_EXEC_TOOL_RE.test(toolName)) {
+  if (L4_EXEC_TOOL_RE.test(normalizedName)) {
     risk = "L4_EXEC";
-  } else if (L3_DESTRUCTIVE_TOOL_RE.test(toolName)) {
+  } else if (L3_DESTRUCTIVE_TOOL_RE.test(normalizedName)) {
     risk = "L3_DESTRUCTIVE";
-  } else if (L2_WRITE_TOOL_RE.test(toolName)) {
+  } else if (L2_WRITE_TOOL_RE.test(normalizedName)) {
     risk = "L2_WRITE";
-  } else if (L1_READ_TOOL_RE.test(toolName)) {
+  } else if (L1_READ_TOOL_RE.test(normalizedName)) {
     risk = "L1_READ";
   } else {
     // Unknown tools default fail-closed to L2_WRITE
@@ -644,17 +861,26 @@ export function classifyToolRisk(
 }
 
 // ---------------------------------------------------------------------------
-// Policy Rule Matching Helpers
+// Policy Rule Matching Helpers (H2: Fail-Closed strict arg_guard_json parsing)
 // ---------------------------------------------------------------------------
 
-function parseArgGuard(rawJson: string | null): PolicyArgGuard | null {
-  if (!rawJson) return null;
+type ParsedArgGuardResult =
+  | { status: "none" }
+  | { status: "valid"; guard: PolicyArgGuard }
+  | { status: "invalid" };
+
+function parseArgGuard(rawJson: string | null): ParsedArgGuardResult {
+  if (rawJson === null || rawJson.trim() === "") {
+    return { status: "none" };
+  }
   try {
     const parsed: unknown = JSON.parse(rawJson);
-    const result = PolicyArgGuardSchema.safeParse(parsed);
-    return result.success ? result.data : null;
+    const result = StrictPolicyArgGuardSchema.safeParse(parsed);
+    return result.success
+      ? { status: "valid", guard: result.data }
+      : { status: "invalid" };
   } catch {
-    return null;
+    return { status: "invalid" };
   }
 }
 
@@ -663,18 +889,20 @@ function matchesPathDenyPatterns(
   leaves: ReadonlyArray<{ fieldPath: string; value: string }>
 ): boolean {
   for (const leaf of leaves) {
-    const normalized = normalizeCandidatePathString(leaf.value);
-    for (const pat of patterns) {
-      const normalizedPat = pat.replace(/\\/g, "/");
-      if (normalizedPat.includes("*") || normalizedPat.includes("?")) {
-        if (
-          matchGlobPattern(normalizedPat, normalized) ||
-          matchGlobPattern(`*${normalizedPat}*`, normalized)
-        ) {
+    const candidates = expandNormalizedCandidates(leaf.value);
+    for (const candidate of candidates) {
+      for (const pat of patterns) {
+        const normalizedPat = pat.replace(/\\/g, "/");
+        if (normalizedPat.includes("*") || normalizedPat.includes("?")) {
+          if (
+            matchGlobPattern(normalizedPat, candidate) ||
+            matchGlobPattern(`*${normalizedPat}*`, candidate)
+          ) {
+            return true;
+          }
+        } else if (candidate.includes(normalizedPat)) {
           return true;
         }
-      } else if (normalized.includes(normalizedPat)) {
-        return true;
       }
     }
   }
@@ -693,9 +921,11 @@ function matchesArgRegexDeny(
       continue;
     }
     for (const leaf of leaves) {
-      // Bound input length to avoid catastrophic backtracking on gigantic strings
+      // L7: Cap sampled text at 1024 chars to mitigate catastrophic ReDoS on bad admin regexes
       const sample =
-        leaf.value.length > 8192 ? leaf.value.slice(0, 8192) : leaf.value;
+        leaf.value.length > MAX_ARG_REGEX_SAMPLE_CHARS
+          ? leaf.value.slice(0, MAX_ARG_REGEX_SAMPLE_CHARS)
+          : leaf.value;
       if (re.test(sample)) {
         return true;
       }
@@ -727,10 +957,17 @@ function ruleMatchesRequest(
     return false;
   }
 
-  const guard = parseArgGuard(rule.arg_guard_json);
-  if (!guard) {
+  const parsedGuard = parseArgGuard(rule.arg_guard_json);
+  if (parsedGuard.status === "none") {
     return true;
   }
+
+  // H2: Fail-Closed when non-empty arg_guard_json is malformed or has unknown/typo keys
+  if (parsedGuard.status === "invalid") {
+    return ruleAction !== "allow";
+  }
+
+  const { guard } = parsedGuard;
 
   if (guard.sqlMode !== undefined) {
     if (guard.sqlMode === "read_only") {
@@ -998,13 +1235,14 @@ export class PolicyEngine {
   }
 
   private loadEnabledRules(): PolicyRuleRow[] {
+    // L8: Deterministic ordering with `id ASC` tie-breaker
     return this.db.sqlite
       .prepare(
         `SELECT id, priority, agent_pattern, server_id, tool_pattern,
                 arg_guard_json, action, approval_ttl_sec, enabled, note, created_at
          FROM policy_rules
          WHERE enabled = 1
-         ORDER BY priority ASC, created_at ASC`
+         ORDER BY priority ASC, created_at ASC, id ASC`
       )
       .all() as PolicyRuleRow[];
   }

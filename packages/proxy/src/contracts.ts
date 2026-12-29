@@ -10,6 +10,9 @@ import type {
 
 export const PROXY_PACKAGE_VERSION = "0.1.0";
 
+/** Unified default frame ceiling across stdio-upstream, http-upstream, IPC, and stdio-bridge (4 MiB). */
+export const DEFAULT_MAX_FRAME_BYTES = 4 * 1024 * 1024;
+
 export const SUPPORTED_PROXY_TRANSPORTS: readonly McpTransport[] = [
   "stdio",
   "streamable_http",
@@ -88,10 +91,25 @@ export interface McpProgressNotification extends JsonRpcNotification {
   };
 }
 
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+  [key: string]: unknown;
+}
+
 export interface McpToolDefinition {
   name: string;
+  title?: string;
   description?: string;
   inputSchema?: unknown;
+  outputSchema?: unknown;
+  annotations?: McpToolAnnotations;
+  /** Transport-only metadata excluded from canonical schema pin digest */
+  _meta?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 
 // ---------------------------------------------------------------------------

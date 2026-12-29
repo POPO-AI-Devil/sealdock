@@ -6,6 +6,7 @@ import {
   type PinnedHttpsResponse,
 } from "@sealdock/core";
 import {
+  DEFAULT_MAX_FRAME_BYTES,
   MCP_JSONRPC_ERROR_CODES,
   type JsonRpcId,
   type JsonRpcNotification,
@@ -18,7 +19,7 @@ import {
 
 export const DEFAULT_SSE_KEEPALIVE_MS = 15_000;
 export const DEFAULT_HTTP_UPSTREAM_TIMEOUT_MS = 30_000;
-export const DEFAULT_HTTP_MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const DEFAULT_HTTP_MAX_RESPONSE_BYTES = DEFAULT_MAX_FRAME_BYTES;
 
 const STRIPPED_RESPONSE_HEADERS = new Set([
   "set-cookie",
@@ -183,7 +184,8 @@ export class HttpUpstreamClient {
    * Sends an outbound JSON-RPC 2.0 request over Streamable HTTP / SSE using
    * `@sealdock/core`'s DNS-pinned HTTPS request guard (`pinnedHttpsRequest`),
    * injects bound headers, strips `Set-Cookie` and echoed `Authorization` from
-   * responses, and optionally runs leak-guard scrubbing on the returned payload.
+   * responses, enforces strict JSON-RPC response `id` matching (L9), and runs
+   * leak-guard scrubbing on BOTH SSE notifications (M10) and final responses.
    */
   public async invoke(
     request: JsonRpcRequest,
@@ -261,8 +263,16 @@ export class HttpUpstreamClient {
       ? contentTypeHeader.join(";")
       : (contentTypeHeader ?? "");
 
+    const scrubContext = {
+      serverId: this.options.serverId,
+      serverSlug: this.options.serverSlug,
+      toolName: options.toolName,
+    };
+
+    let leakGuardCount = 0;
+    const leakGuardLabelsSet = new Set<string>();
     let rpcResponse: JsonRpcResponse;
-    let notifications: JsonRpcNotification[] = [];
+    const notifications: JsonRpcNotification[] = [];
 
     if (!rawRes.ok) {
       rpcResponse = {
@@ -276,19 +286,34 @@ export class HttpUpstreamClient {
       };
     } else if (contentType.toLowerCase().includes("text/event-stream")) {
       const parsedSse = parseSseJsonRpcPayload(rawRes.body);
-      notifications = parsedSse.notifications;
-      for (const notif of notifications) {
-        this.options.onNotification?.(notif);
+
+      // M10: Scrub every SSE notification BEFORE forwarding to onNotification or returning
+      for (const rawNotif of parsedSse.notifications) {
+        let safeNotif = rawNotif;
+        if (this.options.scrubber) {
+          const scrubbedNotif = await this.options.scrubber(
+            rawNotif,
+            scrubContext
+          );
+          safeNotif = scrubbedNotif.output;
+          leakGuardCount += scrubbedNotif.matchCount;
+          for (const lbl of scrubbedNotif.labels) {
+            leakGuardLabelsSet.add(lbl);
+          }
+        }
+        notifications.push(safeNotif);
+        this.options.onNotification?.(safeNotif);
       }
-      const matched =
-        parsedSse.responses.find((r) => r.id === rpcId) ??
-        parsedSse.responses[parsedSse.responses.length - 1];
+
+      // L9: Strictly require exact matching response id (never fall back to an unmatched response)
+      const matched = parsedSse.responses.find((r) => r.id === rpcId);
       rpcResponse = matched ?? {
         jsonrpc: "2.0",
         id: rpcId,
         error: {
           code: MCP_JSONRPC_ERROR_CODES.UPSTREAM_ERROR,
-          message: "SSE upstream stream completed without a JSON-RPC response.",
+          message:
+            "SSE upstream stream completed without a JSON-RPC response matching request id.",
         },
       };
     } else {
@@ -299,7 +324,20 @@ export class HttpUpstreamClient {
           typeof parsed === "object" &&
           ("result" in parsed || "error" in parsed)
         ) {
-          rpcResponse = parsed as JsonRpcResponse;
+          const candidate = parsed as JsonRpcResponse;
+          // L9: Validate exact JSON-RPC response id match
+          if (candidate.id !== rpcId) {
+            rpcResponse = {
+              jsonrpc: "2.0",
+              id: rpcId,
+              error: {
+                code: MCP_JSONRPC_ERROR_CODES.UPSTREAM_ERROR,
+                message: "Upstream JSON-RPC response id mismatch.",
+              },
+            };
+          } else {
+            rpcResponse = candidate;
+          }
         } else {
           rpcResponse = {
             jsonrpc: "2.0",
@@ -322,18 +360,13 @@ export class HttpUpstreamClient {
       }
     }
 
-    let leakGuardCount = 0;
-    let leakGuardLabels: string[] = [];
-
     if (this.options.scrubber) {
-      const scrubbed = await this.options.scrubber(rpcResponse, {
-        serverId: this.options.serverId,
-        serverSlug: this.options.serverSlug,
-        toolName: options.toolName,
-      });
+      const scrubbed = await this.options.scrubber(rpcResponse, scrubContext);
       rpcResponse = scrubbed.output;
-      leakGuardCount = scrubbed.matchCount;
-      leakGuardLabels = scrubbed.labels;
+      leakGuardCount += scrubbed.matchCount;
+      for (const lbl of scrubbed.labels) {
+        leakGuardLabelsSet.add(lbl);
+      }
     }
 
     return {
@@ -342,7 +375,7 @@ export class HttpUpstreamClient {
       response: rpcResponse,
       notifications,
       leakGuardCount,
-      leakGuardLabels,
+      leakGuardLabels: Array.from(leakGuardLabelsSet),
     };
   }
 }
