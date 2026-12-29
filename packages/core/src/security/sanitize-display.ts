@@ -3,19 +3,23 @@ import crypto from "node:crypto";
 export const DEFAULT_MAX_DISPLAY_LENGTH = 512;
 export const DEFAULT_MAX_ARGS_PREVIEW_LENGTH = 1024;
 export const DEFAULT_MAX_ARGS_DEPTH = 12;
+export const MAX_CANONICAL_DEPTH = 32;
 
 const TRUNCATION_SUFFIX = "… [truncated]";
+const KEY_COLLISION_BANNER =
+  "⚠ KEY COLLISION DETECTED: multiple argument keys normalized identically — inspect carefully before deciding.\n";
 
-// Matches ANSI CSI, OSC, 2-byte ESC sequences, and C1 CSI (0x9B)
-const ANSI_ESCAPE_RE =
-  // eslint-disable-next-line no-control-regex
-  /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]|\u009b[0-?]*[ -/]*[@-~]/g;
+const PROTOTYPE_POLLUTION_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
-// Unicode BiDi control characters (Trojan Source / UI spoofing):
-// U+202A-U+202E (LRE, RLE, PDF, LRO, RLO)
-// U+2066-U+2069 (LRI, RLI, FSI, PDI)
-// U+200E-U+200F (LRM, RLM), U+061C (ALM)
-const UNICODE_BIDI_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
+// Unicode format (BiDi, zero-width, BOM, soft-hyphen, word-joiner), line/paragraph separators,
+// Mongolian vowel separator (U+180E), variation selectors (U+FE00-U+FE0F), and Tags (U+E0000-U+E007F)
+const INVISIBLE_UNICODE_RE =
+  // eslint-disable-next-line no-misleading-character-class
+  /[\p{Cf}\p{Zl}\p{Zp}\u{180E}\u{E0000}-\u{E007F}\u{FE00}-\u{FE0F}]/gu;
 
 // Control characters excluding \n and \t (when preserveNewlines=true)
 // eslint-disable-next-line no-control-regex
@@ -33,7 +37,7 @@ export interface SanitizeDisplayOptions {
 export interface SanitizedDisplayText {
   text: string;
   truncated: boolean;
-  strippedCount: number;
+  escapedCount: number;
 }
 
 export interface SanitizeApprovalArgsOptions {
@@ -46,7 +50,18 @@ export interface SanitizedApprovalArgs {
   truncated: boolean;
   originalByteLength: number;
   argsSha256: string;
-  strippedControlCount: number;
+  escapedControlCount: number;
+  hasAnomalies: boolean;
+  keyCollisions: string[];
+}
+
+function formatVisibleEscape(char: string): string {
+  const cp = char.codePointAt(0);
+  if (cp === undefined) return "";
+  if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) {
+    return `\\x${cp.toString(16).padStart(2, "0")}`;
+  }
+  return `\\u{${cp.toString(16).toUpperCase()}}`;
 }
 
 function truncateCodePoints(
@@ -72,8 +87,9 @@ function truncateCodePoints(
 }
 
 /**
- * Strips ANSI escape sequences, Unicode BiDi directional overrides, and control
- * characters from untrusted strings before rendering inside approval cards.
+ * Visibly escapes ANSI ESC/C1 control characters, Unicode BiDi overrides, zero-width
+ * joiners/format characters, line/paragraph separators, variation selectors, and Tag
+ * characters instead of silently deleting them, so approvers immediately see spoofing attempts.
  */
 export function sanitizeDisplayText(
   input: string,
@@ -81,31 +97,41 @@ export function sanitizeDisplayText(
 ): SanitizedDisplayText {
   const maxLength = options.maxLength ?? DEFAULT_MAX_DISPLAY_LENGTH;
   const preserveNewlines = options.preserveNewlines ?? false;
-  let strippedCount = 0;
-
-  let cleaned = input.replace(ANSI_ESCAPE_RE, () => {
-    strippedCount += 1;
-    return "";
-  });
-
-  cleaned = cleaned.replace(UNICODE_BIDI_RE, () => {
-    strippedCount += 1;
-    return "";
-  });
+  let escapedCount = 0;
 
   const controlRe = preserveNewlines
     ? CONTROL_CHARS_PRESERVE_NL_RE
     : CONTROL_CHARS_ALL_RE;
-  cleaned = cleaned.replace(controlRe, () => {
-    strippedCount += 1;
-    return "";
+
+  let cleaned = input.replace(controlRe, (ch) => {
+    escapedCount += 1;
+    return formatVisibleEscape(ch);
+  });
+
+  cleaned = cleaned.replace(INVISIBLE_UNICODE_RE, (ch) => {
+    escapedCount += 1;
+    return formatVisibleEscape(ch);
   });
 
   const { text, truncated } = truncateCodePoints(cleaned, maxLength);
-  return { text, truncated, strippedCount };
+  return { text, truncated, escapedCount };
 }
 
-function canonicalizeValue(value: unknown, seen: WeakSet<object>): unknown {
+function canonicalizeValue(
+  value: unknown,
+  seen: WeakSet<object>,
+  depth = 0
+): unknown {
+  if (depth > MAX_CANONICAL_DEPTH) {
+    throw new RangeError(
+      `Arguments exceed maximum canonical nesting depth (${MAX_CANONICAL_DEPTH}).`
+    );
+  }
+  if (typeof value === "bigint") {
+    throw new TypeError(
+      "BigInt values are not supported in canonical MCP tool arguments."
+    );
+  }
   if (value === null || typeof value !== "object") {
     return value;
   }
@@ -115,14 +141,21 @@ function canonicalizeValue(value: unknown, seen: WeakSet<object>): unknown {
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => canonicalizeValue(item, seen));
+      return value.map((item) => canonicalizeValue(item, seen, depth + 1));
     }
     const obj = value as Record<string, unknown>;
-    const sorted: Record<string, unknown> = {};
+    // Null-prototype object ensures own "__proto__" keys are preserved as data properties
+    // rather than invoking Object.prototype.__proto__ setter and silently disappearing.
+    const sorted = Object.create(null) as Record<string, unknown>;
     for (const key of Object.keys(obj).sort()) {
       const prop = obj[key];
       if (prop !== undefined) {
-        sorted[key] = canonicalizeValue(prop, seen);
+        Object.defineProperty(sorted, key, {
+          value: canonicalizeValue(prop, seen, depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
     }
     return sorted;
@@ -132,12 +165,20 @@ function canonicalizeValue(value: unknown, seen: WeakSet<object>): unknown {
 }
 
 /**
- * Computes a deterministic SHA-256 hex digest over canonicalized JSON arguments.
+ * Computes a deterministic SHA-256 hex digest over canonicalized JSON arguments,
+ * preserving all own keys including "__proto__", "constructor", and "prototype".
+ * Fails closed on nesting depth > 32 or BigInt values.
  */
 export function computeCanonicalArgsSha256(args: unknown): string {
-  const canonical = canonicalizeValue(args ?? null, new WeakSet());
+  const canonical = canonicalizeValue(args ?? null, new WeakSet(), 0);
   const serialized = JSON.stringify(canonical) ?? "null";
   return crypto.createHash("sha256").update(serialized, "utf8").digest("hex");
+}
+
+interface SanitizeAuditState {
+  escaped: number;
+  hasAnomalies: boolean;
+  keyCollisions: string[];
 }
 
 function sanitizeArgsTree(
@@ -145,9 +186,10 @@ function sanitizeArgsTree(
   depth: number,
   maxDepth: number,
   seen: WeakSet<object>,
-  counter: { stripped: number }
+  state: SanitizeAuditState
 ): unknown {
   if (depth > maxDepth) {
+    state.hasAnomalies = true;
     return "[MaxDepthExceeded]";
   }
   if (typeof value === "string") {
@@ -155,7 +197,10 @@ function sanitizeArgsTree(
       maxLength: Number.MAX_SAFE_INTEGER,
       preserveNewlines: true,
     });
-    counter.stripped += res.strippedCount;
+    state.escaped += res.escapedCount;
+    if (res.escapedCount > 0) {
+      state.hasAnomalies = true;
+    }
     return res.text;
   }
   if (
@@ -166,47 +211,59 @@ function sanitizeArgsTree(
   ) {
     return value;
   }
-  if (typeof value === "bigint") {
-    return value.toString();
-  }
   if (typeof value !== "object") {
     return String(value);
   }
   if (seen.has(value)) {
+    state.hasAnomalies = true;
     return "[Circular]";
   }
   seen.add(value);
   try {
     if (Array.isArray(value)) {
       return value.map((item) =>
-        sanitizeArgsTree(item, depth + 1, maxDepth, seen, counter)
+        sanitizeArgsTree(item, depth + 1, maxDepth, seen, state)
       );
     }
     const inputObj = value as Record<string, unknown>;
-    const out: Record<string, unknown> = Object.create(null) as Record<
-      string,
-      unknown
-    >;
+    const out = Object.create(null) as Record<string, unknown>;
+    let collisionCounter = 0;
+
     for (const rawKey of Object.keys(inputObj)) {
-      if (
-        rawKey === "__proto__" ||
-        rawKey === "constructor" ||
-        rawKey === "prototype"
-      ) {
-        continue;
+      if (PROTOTYPE_POLLUTION_KEYS.has(rawKey)) {
+        // NEVER silently drop __proto__ / constructor / prototype — display verbatim and flag anomaly
+        state.hasAnomalies = true;
       }
+
       const cleanKey = sanitizeDisplayText(rawKey, {
         maxLength: 128,
         preserveNewlines: false,
       });
-      counter.stripped += cleanKey.strippedCount;
-      out[cleanKey.text] = sanitizeArgsTree(
-        inputObj[rawKey],
-        depth + 1,
-        maxDepth,
-        seen,
-        counter
-      );
+      state.escaped += cleanKey.escapedCount;
+      if (cleanKey.escapedCount > 0 || cleanKey.truncated) {
+        state.hasAnomalies = true;
+      }
+
+      let targetKey = cleanKey.text;
+      if (Object.prototype.hasOwnProperty.call(out, targetKey)) {
+        collisionCounter += 1;
+        state.hasAnomalies = true;
+        state.keyCollisions.push(targetKey);
+        targetKey = `${targetKey} [⚠ KEY COLLISION #${collisionCounter}]`;
+      }
+
+      Object.defineProperty(out, targetKey, {
+        value: sanitizeArgsTree(
+          inputObj[rawKey],
+          depth + 1,
+          maxDepth,
+          seen,
+          state
+        ),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   } finally {
@@ -227,7 +284,7 @@ export function sanitizeApprovalArgs(
     options.maxPreviewLength ?? DEFAULT_MAX_ARGS_PREVIEW_LENGTH;
   const maxDepth = options.maxDepth ?? DEFAULT_MAX_ARGS_DEPTH;
 
-  const canonical = canonicalizeValue(args ?? null, new WeakSet());
+  const canonical = canonicalizeValue(args ?? null, new WeakSet(), 0);
   const rawSerialized = JSON.stringify(canonical) ?? "null";
   const originalByteLength = Buffer.byteLength(rawSerialized, "utf8");
   const argsSha256 = crypto
@@ -235,17 +292,26 @@ export function sanitizeApprovalArgs(
     .update(rawSerialized, "utf8")
     .digest("hex");
 
-  const counter = { stripped: 0 };
+  const state: SanitizeAuditState = {
+    escaped: 0,
+    hasAnomalies: false,
+    keyCollisions: [],
+  };
   const sanitizedTree = sanitizeArgsTree(
     canonical,
     0,
     maxDepth,
     new WeakSet(),
-    counter
+    state
   );
   const pretty = JSON.stringify(sanitizedTree, null, 2) ?? "null";
+  const combined =
+    state.keyCollisions.length > 0
+      ? `${KEY_COLLISION_BANNER}${pretty}`
+      : pretty;
+
   const { text: preview, truncated } = truncateCodePoints(
-    pretty,
+    combined,
     maxPreviewLength
   );
 
@@ -254,6 +320,8 @@ export function sanitizeApprovalArgs(
     truncated,
     originalByteLength,
     argsSha256,
-    strippedControlCount: counter.stripped,
+    escapedControlCount: state.escaped,
+    hasAnomalies: state.hasAnomalies,
+    keyCollisions: state.keyCollisions,
   };
 }

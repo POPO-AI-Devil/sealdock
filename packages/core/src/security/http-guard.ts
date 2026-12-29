@@ -1,24 +1,27 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { RuntimeMode } from "../types.js";
 import {
   SecurityConfigError,
   assertKeyDataIsolation,
+  ensureSecureKeyFilePermissions,
   getDefaultStoragePaths,
 } from "./config-isolation.js";
 
 export const CSRF_COOKIE_NAME = "sealdock_csrf_nonce";
 export const CSRF_HEADER_NAME = "x-sealdock-csrf";
 export const DEFAULT_MAX_JSON_BODY_BYTES = 64 * 1024;
-export const MIN_ONLINE_PASSWORD_LENGTH = 16;
+export const DEFAULT_MAX_JSON_DEPTH = 32;
 export const MIN_SESSION_SECRET_BYTES = 32;
 
 const STRICT_LOCAL_HOST_RE =
   /^(localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/i;
 
-const SCRYPT_HASH_RE =
-  /^scrypt\$\d+\$\d+\$\d+\$[A-Za-z0-9+/=_-]{16,}\$[A-Za-z0-9+/=_-]{32,}$/;
 const ARGON2ID_HASH_RE =
   /^\$argon2id\$v=\d+\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=_-]{16,}\$[A-Za-z0-9+/=_-]{32,}$/;
+
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export type HeaderBag =
   | Headers
@@ -57,12 +60,21 @@ export interface OnlineStartupSecurityConfig {
   keyDir: string;
   publicUrl: PublicUrlInfo;
   authUsername: string;
-  hasPasswordHash: boolean;
+  sessionSecretSource: "env" | "file";
 }
 
 export type StartupSecurityConfig =
   | LocalStartupSecurityConfig
   | OnlineStartupSecurityConfig;
+
+export interface ValidateStartupOptions {
+  /**
+   * Strictly for single-disk local test harnesses.
+   * In production online deployments (/data and /keys mounted on separate volumes),
+   * leave false so `stat(dataDir).dev !== stat(keyDir).dev` is enforced when both exist.
+   */
+  allowSameDeviceForLocalTest?: boolean;
+}
 
 function readHeader(headers: HeaderBag, name: string): string | null {
   if (typeof Headers !== "undefined" && headers instanceof Headers) {
@@ -314,15 +326,63 @@ export function parseCookieValue(
   return null;
 }
 
+class ForbiddenJsonKeyError extends Error {
+  constructor(key: string) {
+    super(`Forbidden prototype key "${key}" in JSON payload.`);
+    this.name = "ForbiddenJsonKeyError";
+  }
+}
+
 /**
- * Parses JSON input with a hard byte limit to prevent memory exhaustion DoS.
+ * Fast O(n) pre-scanner that measures structural nesting depth before JSON.parse runs,
+ * preventing deeply nested payload DoS / stack overflow.
+ */
+function exceedsJsonNestingDepth(raw: string, maxDepth: number): boolean {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      depth += 1;
+      if (depth > maxDepth) {
+        return true;
+      }
+    } else if (ch === "}" || ch === "]") {
+      depth -= 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * Parses JSON input with a hard byte limit, max nesting depth (default 32),
+ * and prototype-pollution key rejection (`__proto__`, `constructor`, `prototype`).
  */
 export async function parseBoundedJsonBody(
   source: string | Buffer | AsyncIterable<Uint8Array | string>,
-  maxBytes = DEFAULT_MAX_JSON_BODY_BYTES
+  maxBytes = DEFAULT_MAX_JSON_BODY_BYTES,
+  maxDepth = DEFAULT_MAX_JSON_DEPTH
 ): Promise<BoundedJsonBodyResult> {
   if (!Number.isInteger(maxBytes) || maxBytes < 1) {
     throw new Error("maxBytes must be a positive integer");
+  }
+  if (!Number.isInteger(maxDepth) || maxDepth < 1) {
+    throw new Error("maxDepth must be a positive integer");
   }
 
   let rawBuffer: Buffer;
@@ -365,10 +425,31 @@ export async function parseBoundedJsonBody(
     rawBuffer = Buffer.concat(chunks);
   }
 
+  const rawText = rawBuffer.toString("utf8");
+  if (exceedsJsonNestingDepth(rawText, maxDepth)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `JSON nesting depth exceeds maximum allowed depth (${maxDepth}).`,
+    };
+  }
+
   try {
-    const data: unknown = JSON.parse(rawBuffer.toString("utf8"));
+    const data: unknown = JSON.parse(rawText, (key, value: unknown) => {
+      if (FORBIDDEN_JSON_KEYS.has(key)) {
+        throw new ForbiddenJsonKeyError(key);
+      }
+      return value;
+    });
     return { ok: true, data, byteLength: rawBuffer.byteLength };
-  } catch {
+  } catch (err) {
+    if (err instanceof ForbiddenJsonKeyError) {
+      return {
+        ok: false,
+        status: 400,
+        error: err.message,
+      };
+    }
     return {
       ok: false,
       status: 400,
@@ -377,6 +458,12 @@ export async function parseBoundedJsonBody(
   }
 }
 
+/**
+ * Strictly parses SEALDOCK_PUBLIC_URL for online mode.
+ * Normalizes default port `:443` and uppercase hostnames via `new URL(x).origin`,
+ * while rejecting non-HTTPS schemes, credentials, paths, query strings, fragments,
+ * and loopback/unspecified hosts.
+ */
 export function parseStrictPublicUrl(
   rawUrl: string | undefined
 ): PublicUrlInfo {
@@ -418,11 +505,18 @@ export function parseStrictPublicUrl(
     );
   }
 
-  const normalizedInput = trimmed.replace(/\/+$/, "");
-  if (normalizedInput !== parsed.origin) {
+  if (parsed.pathname !== "/" && parsed.pathname !== "") {
     throw new SecurityConfigError(
       "INVALID_PUBLIC_URL",
       "SEALDOCK_PUBLIC_URL must be an origin without path segments."
+    );
+  }
+
+  const normalizedOrigin = new URL(parsed.origin).origin;
+  if (normalizedOrigin !== parsed.origin) {
+    throw new SecurityConfigError(
+      "INVALID_PUBLIC_URL",
+      "SEALDOCK_PUBLIC_URL origin failed canonical normalization."
     );
   }
 
@@ -445,21 +539,88 @@ export function parseStrictPublicUrl(
   }
 
   return {
-    origin: parsed.origin,
+    origin: normalizedOrigin,
     hostname,
     port: parsed.port || "443",
     hostWithOptionalPort: parsed.host.toLowerCase(),
   };
 }
 
+function assertHighEntropySessionSecret(raw: string): void {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new SecurityConfigError(
+      "MISSING_SESSION_SECRET",
+      "Online mode requires a non-empty high-entropy session secret."
+    );
+  }
+  const secretBytes = /^[0-9a-fA-F]{64,}$/.test(trimmed)
+    ? Buffer.from(trimmed, "hex")
+    : Buffer.from(trimmed, "utf8");
+  if (
+    secretBytes.length < MIN_SESSION_SECRET_BYTES ||
+    new Set(secretBytes).size < 8
+  ) {
+    throw new SecurityConfigError(
+      "WEAK_SESSION_SECRET",
+      "Session secret must have at least 32 high-entropy bytes."
+    );
+  }
+}
+
+function validateExistingSessionKeyFile(sessionKeyPath: string): boolean {
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(sessionKeyPath, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      return false;
+    }
+    if (code === "ELOOP") {
+      throw new SecurityConfigError(
+        "SYMLINK_KEY_FILE_FORBIDDEN",
+        "session.key must not be a symbolic link."
+      );
+    }
+    throw err;
+  }
+
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size === 0 || st.size > 512) {
+      throw new SecurityConfigError(
+        "INVALID_SESSION_KEY_FILE",
+        "session.key must be a regular non-empty file <= 512 bytes."
+      );
+    }
+    ensureSecureKeyFilePermissions(sessionKeyPath, fd);
+    const buf = Buffer.alloc(st.size);
+    const bytesRead = fs.readSync(fd, buf, 0, st.size, 0);
+    const raw = buf.subarray(0, bytesRead).toString("utf8");
+    buf.fill(0);
+    assertHighEntropySessionSecret(raw);
+    return true;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Fail-Closed startup security validator.
  * - Always validates SEALDOCK_MODE and physical key/data directory isolation.
- * - In SEALDOCK_MODE=online, enforces HTTPS SEALDOCK_PUBLIC_URL, isolated keyDir/dataDir,
- *   strong auth credentials, and optional high-entropy session secret.
+ * - In SEALDOCK_MODE=online, enforces:
+ *   1. HTTPS SEALDOCK_PUBLIC_URL (normalized origin, no credentials/path/loopback)
+ *   2. Separate mounted volume (`st_dev` distinct) when both `dataDir` and `keyDir`
+ *      exist on disk (unless `allowSameDeviceForLocalTest` is explicitly set for tests)
+ *   3. Valid `SEALDOCK_AUTH_USERNAME` and Argon2id `SEALDOCK_AUTH_PASSWORD_HASH`
+ *      (plaintext `SEALDOCK_AUTH_PASSWORD` and non-Argon2id hashes are rejected)
+ *   4. Mandatory high-entropy `SEALDOCK_SESSION_SECRET` or `0600` `keyDir/session.key`
  */
 export function validateStartupSecurityConfig(
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  options: ValidateStartupOptions = {}
 ): StartupSecurityConfig {
   const rawMode = env.SEALDOCK_MODE?.trim().toLowerCase();
   let mode: RuntimeMode;
@@ -486,6 +647,29 @@ export function validateStartupSecurityConfig(
 
   const publicUrl = parseStrictPublicUrl(env.SEALDOCK_PUBLIC_URL);
 
+  // When both directories exist on disk, enforce separate volume mount (distinct st_dev)
+  // unless explicitly bypassed in single-disk test harnesses.
+  if (!options.allowSameDeviceForLocalTest) {
+    let dataStat: fs.BigIntStats | null = null;
+    let keyStat: fs.BigIntStats | null = null;
+    try {
+      dataStat = fs.statSync(dataDir, { bigint: true });
+    } catch {
+      dataStat = null;
+    }
+    try {
+      keyStat = fs.statSync(keyDir, { bigint: true });
+    } catch {
+      keyStat = null;
+    }
+    if (dataStat !== null && keyStat !== null && dataStat.dev === keyStat.dev) {
+      throw new SecurityConfigError(
+        "SAME_VOLUME_ISOLATION_VIOLATION",
+        "Online mode requires dataDir and keyDir to be mounted on separate volumes (distinct st_dev)."
+      );
+    }
+  }
+
   const authUsername = env.SEALDOCK_AUTH_USERNAME?.trim() ?? "";
   if (
     !authUsername ||
@@ -498,53 +682,42 @@ export function validateStartupSecurityConfig(
     );
   }
 
-  const passwordHash = env.SEALDOCK_AUTH_PASSWORD_HASH?.trim() ?? "";
-  const plainPassword = env.SEALDOCK_AUTH_PASSWORD ?? "";
-  let hasPasswordHash = false;
-
-  if (passwordHash) {
-    if (
-      !SCRYPT_HASH_RE.test(passwordHash) &&
-      !ARGON2ID_HASH_RE.test(passwordHash)
-    ) {
-      throw new SecurityConfigError(
-        "INVALID_AUTH_PASSWORD_HASH",
-        "SEALDOCK_AUTH_PASSWORD_HASH must be a valid scrypt or argon2id hash."
-      );
-    }
-    hasPasswordHash = true;
-  } else if (plainPassword) {
-    if (
-      plainPassword.length < MIN_ONLINE_PASSWORD_LENGTH ||
-      /[\0]/.test(plainPassword) ||
-      new Set(plainPassword).size < 8
-    ) {
-      throw new SecurityConfigError(
-        "WEAK_AUTH_PASSWORD",
-        `Online mode requires SEALDOCK_AUTH_PASSWORD_HASH or a strong SEALDOCK_AUTH_PASSWORD (>= ${MIN_ONLINE_PASSWORD_LENGTH} chars, >= 8 unique chars).`
-      );
-    }
-  } else {
+  if (env.SEALDOCK_AUTH_PASSWORD && env.SEALDOCK_AUTH_PASSWORD.length > 0) {
     throw new SecurityConfigError(
-      "MISSING_AUTH_CREDENTIALS",
-      "Online mode requires SEALDOCK_AUTH_PASSWORD_HASH or SEALDOCK_AUTH_PASSWORD."
+      "PLAINTEXT_PASSWORD_FORBIDDEN",
+      "Online mode forbids plaintext SEALDOCK_AUTH_PASSWORD; provide an Argon2id SEALDOCK_AUTH_PASSWORD_HASH."
     );
   }
 
-  const sessionSecret = env.SEALDOCK_SESSION_SECRET?.trim();
-  if (sessionSecret !== undefined && sessionSecret.length > 0) {
-    const secretBytes = /^[0-9a-fA-F]{64,}$/.test(sessionSecret)
-      ? Buffer.from(sessionSecret, "hex")
-      : Buffer.from(sessionSecret, "utf8");
-    if (
-      secretBytes.length < MIN_SESSION_SECRET_BYTES ||
-      new Set(secretBytes).size < 8
-    ) {
+  const passwordHash = env.SEALDOCK_AUTH_PASSWORD_HASH?.trim() ?? "";
+  if (!passwordHash) {
+    throw new SecurityConfigError(
+      "MISSING_AUTH_CREDENTIALS",
+      "Online mode requires an Argon2id SEALDOCK_AUTH_PASSWORD_HASH."
+    );
+  }
+  if (!ARGON2ID_HASH_RE.test(passwordHash)) {
+    throw new SecurityConfigError(
+      "INVALID_AUTH_PASSWORD_HASH",
+      "Online mode requires SEALDOCK_AUTH_PASSWORD_HASH in strict Argon2id ($argon2id$...) format."
+    );
+  }
+
+  const envSessionSecret = env.SEALDOCK_SESSION_SECRET?.trim() ?? "";
+  let sessionSecretSource: "env" | "file";
+  if (envSessionSecret.length > 0) {
+    assertHighEntropySessionSecret(envSessionSecret);
+    sessionSecretSource = "env";
+  } else {
+    const sessionKeyPath = path.join(keyDir, "session.key");
+    const hasFile = validateExistingSessionKeyFile(sessionKeyPath);
+    if (!hasFile) {
       throw new SecurityConfigError(
-        "WEAK_SESSION_SECRET",
-        "SEALDOCK_SESSION_SECRET must have at least 32 high-entropy bytes."
+        "MISSING_SESSION_SECRET",
+        "Online mode requires SEALDOCK_SESSION_SECRET or an existing 0600 keyDir/session.key file."
       );
     }
+    sessionSecretSource = "file";
   }
 
   return {
@@ -553,6 +726,6 @@ export function validateStartupSecurityConfig(
     keyDir,
     publicUrl,
     authUsername,
-    hasPasswordHash,
+    sessionSecretSource,
   };
 }

@@ -1,16 +1,19 @@
-import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import {
   SecurityConfigError,
+  assertDisjointDeviceInodes,
   assertKeyDataIsolation,
+  enforcePosixModeAndOwner,
+  ensureSecureDataDir,
 } from "../security/config-isolation.js";
 import { schema, type SealdockSchema } from "./schema.js";
 
 export * from "./schema.js";
 
 export const DEFAULT_DB_FILENAME = "sealdock.db";
+export const SCHEMA_USER_VERSION = 1;
 
 export interface OpenDatabaseOptions {
   dataDir: string;
@@ -43,14 +46,14 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     id TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
-    transport TEXT NOT NULL,
+    transport TEXT NOT NULL CHECK(transport IN ('stdio', 'streamable_http', 'sse')),
     command TEXT,
     args_json TEXT,
     upstream_url TEXT,
     plain_env_json TEXT,
     secret_bindings_json TEXT NOT NULL,
-    default_action TEXT NOT NULL DEFAULT 'ask',
-    enabled INTEGER NOT NULL DEFAULT 1,
+    default_action TEXT NOT NULL DEFAULT 'ask' CHECK(default_action IN ('allow', 'ask', 'deny')),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );`,
@@ -60,7 +63,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     tool_name TEXT NOT NULL,
     schema_sha256 TEXT NOT NULL,
     description_snapshot TEXT NOT NULL,
-    risk_level TEXT NOT NULL,
+    risk_level TEXT NOT NULL CHECK(risk_level IN ('L1_READ', 'L2_WRITE', 'L3_DESTRUCTIVE', 'L4_EXEC')),
     pinned_at INTEGER NOT NULL,
     UNIQUE(server_id, tool_name)
   );`,
@@ -71,9 +74,9 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     server_id TEXT NOT NULL,
     tool_pattern TEXT NOT NULL,
     arg_guard_json TEXT,
-    action TEXT NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('allow', 'ask', 'deny')),
     approval_ttl_sec INTEGER DEFAULT 120,
-    enabled INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
     note TEXT,
     created_at INTEGER NOT NULL
   );`,
@@ -94,12 +97,12 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     agent_id TEXT NOT NULL,
     server_id TEXT NOT NULL,
     tool_name TEXT NOT NULL,
-    risk_level TEXT NOT NULL,
+    risk_level TEXT NOT NULL CHECK(risk_level IN ('L1_READ', 'L2_WRITE', 'L3_DESTRUCTIVE', 'L4_EXEC')),
     args_redacted_json TEXT NOT NULL,
     args_sha256 TEXT NOT NULL,
     matched_rule_id TEXT,
     reason TEXT NOT NULL,
-    status TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'approved_once', 'approved_15m', 'denied', 'expired', 'cancelled', 'aborted_restart')),
     decided_by TEXT,
     decided_channel TEXT,
     decided_at INTEGER,
@@ -109,9 +112,9 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS approval_channels (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    provider TEXT NOT NULL,
+    provider TEXT NOT NULL CHECK(provider IN ('telegram', 'feishu', 'bark', 'wecom', 'slack', 'webhook')),
     config_cipher_envelope TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
     last_status TEXT,
     last_error TEXT,
     updated_at INTEGER NOT NULL
@@ -123,13 +126,13 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     agent_id TEXT NOT NULL,
     server_slug TEXT NOT NULL,
     tool_name TEXT NOT NULL,
-    risk_level TEXT NOT NULL,
+    risk_level TEXT NOT NULL CHECK(risk_level IN ('L1_READ', 'L2_WRITE', 'L3_DESTRUCTIVE', 'L4_EXEC')),
     args_summary_redacted TEXT NOT NULL,
-    decision TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('allowed', 'approved_once', 'approved_15m', 'denied', 'expired', 'circuit_broken')),
     approval_id TEXT,
     decided_channel TEXT,
     latency_ms INTEGER NOT NULL,
-    upstream_status TEXT NOT NULL,
+    upstream_status TEXT NOT NULL CHECK(upstream_status IN ('ok', 'error', 'blocked', 'skipped')),
     leak_guard_count INTEGER NOT NULL DEFAULT 0,
     leak_guard_labels_json TEXT,
     prev_hash TEXT NOT NULL,
@@ -137,17 +140,13 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   );`,
   `CREATE TABLE IF NOT EXISTS circuit_breakers (
     scope_key TEXT PRIMARY KEY,
-    state TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('closed', 'open')),
     trigger_reason TEXT,
     tripped_at INTEGER,
     window_count INTEGER NOT NULL DEFAULT 0,
     reset_by TEXT,
     updated_at INTEGER NOT NULL
   );`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS uq_tool_schema_pins_server_tool
-    ON tool_schema_pins(server_id, tool_name);`,
-  `CREATE INDEX IF NOT EXISTS idx_tool_schema_pins_server
-    ON tool_schema_pins(server_id);`,
   `CREATE INDEX IF NOT EXISTS idx_policy_rules_enabled_priority
     ON policy_rules(enabled, priority);`,
   `CREATE INDEX IF NOT EXISTS idx_ephemeral_grants_lookup
@@ -156,6 +155,16 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     ON approvals(status, expires_at);`,
   `CREATE INDEX IF NOT EXISTS idx_audit_events_ts
     ON audit_events(ts);`,
+  `CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_update
+    BEFORE UPDATE ON audit_events
+    BEGIN
+      SELECT RAISE(ABORT, 'audit_events is append-only: UPDATE is forbidden');
+    END;`,
+  `CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_delete
+    BEFORE DELETE ON audit_events
+    BEGIN
+      SELECT RAISE(ABORT, 'audit_events is append-only: DELETE is forbidden');
+    END;`,
 ];
 
 export const ALL_TABLE_NAMES = [
@@ -175,6 +184,7 @@ export function applyIdempotentSchema(sqlite: Database.Database): void {
     for (const stmt of SCHEMA_STATEMENTS) {
       sqlite.exec(stmt);
     }
+    sqlite.pragma(`user_version = ${SCHEMA_USER_VERSION}`);
   });
   migrate();
 }
@@ -199,21 +209,26 @@ export function openDatabase(options: OpenDatabaseOptions): SealdockDatabase {
     );
   }
 
-  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  try {
-    fs.chmodSync(dataDir, 0o700);
-  } catch {
-    // Ignore on filesystems without POSIX chmod support
-  }
+  const secureDataDir = ensureSecureDataDir(dataDir);
+  assertDisjointDeviceInodes(secureDataDir, keyDir);
 
-  const dbPath = path.join(dataDir, fileName);
+  const dbPath = path.join(secureDataDir, fileName);
   const sqlite = new Database(dbPath);
   try {
-    sqlite.pragma("journal_mode = WAL");
+    const journalMode = String(
+      sqlite.pragma("journal_mode = WAL", { simple: true })
+    ).toLowerCase();
+    if (journalMode !== "wal") {
+      throw new SecurityConfigError(
+        "SQLITE_WAL_REQUIRED",
+        `Failed to enable SQLite WAL mode (got "${journalMode}").`
+      );
+    }
     sqlite.pragma("foreign_keys = ON");
     sqlite.pragma("busy_timeout = 5000");
 
     applyIdempotentSchema(sqlite);
+    enforcePosixModeAndOwner(dbPath, 0o600);
   } catch (err) {
     sqlite.close();
     throw err;
@@ -225,7 +240,7 @@ export function openDatabase(options: OpenDatabaseOptions): SealdockDatabase {
     db,
     sqlite,
     dbPath,
-    dataDir,
+    dataDir: secureDataDir,
     keyDir,
     close: () => {
       if (sqlite.open) {

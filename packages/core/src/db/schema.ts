@@ -55,7 +55,6 @@ export const toolSchemaPins = sqliteTable(
       table.serverId,
       table.toolName
     ),
-    index("idx_tool_schema_pins_server").on(table.serverId),
   ]
 );
 

@@ -12,6 +12,7 @@ import {
 } from "./config-isolation.js";
 
 export const MASTER_KEY_BYTES = 32;
+export const MAX_KEY_FILE_BYTES = 256;
 export const GCM_IV_BYTES = 12;
 export const GCM_TAG_BYTES = 16;
 export const ENVELOPE_VERSION = "v1";
@@ -32,6 +33,8 @@ export const SUBKEY_CONTEXTS = [
 ] as const;
 
 export type SubKeyContext = (typeof SUBKEY_CONTEXTS)[number];
+
+const SUBKEY_CONTEXT_SET: ReadonlySet<string> = new Set(SUBKEY_CONTEXTS);
 
 export interface HitlCallbackTokenPayload {
   approvalId: string;
@@ -91,54 +94,23 @@ export function parseKeyMaterial(raw: string): Buffer {
   );
 }
 
-/**
- * Loads an existing 32-byte master key or atomically creates one with O_EXCL and mode 0600.
- * Refuses symlinked directories, symlinked key files, and directory hijacking.
- */
-export function loadOrCreateMasterKey(keyFile: string): Buffer {
-  const resolvedKeyFile = path.resolve(keyFile);
-  const keyDir = path.dirname(resolvedKeyFile);
-  ensureSecureKeyDir(keyDir);
+function sleepSyncMs(ms: number): void {
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  Atomics.wait(view, 0, 0, ms);
+}
 
-  let existingStat: fs.Stats | null = null;
-  try {
-    existingStat = fs.lstatSync(resolvedKeyFile);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw err;
-    }
-  }
-
-  if (existingStat !== null) {
-    ensureSecureKeyFilePermissions(resolvedKeyFile);
-    const content = fs.readFileSync(resolvedKeyFile, "utf8");
-    return parseKeyMaterial(content);
-  }
-
-  const generated = crypto.randomBytes(MASTER_KEY_BYTES);
-  const hexKey = generated.toString("hex");
+function tryReadExistingKeyFile(resolvedKeyFile: string): Buffer | null {
   const openFlags =
-    fs.constants.O_WRONLY |
-    fs.constants.O_CREAT |
-    fs.constants.O_EXCL |
-    (fs.constants.O_NOFOLLOW ?? 0);
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
 
+  let fd: number;
   try {
-    const fd = fs.openSync(resolvedKeyFile, openFlags, 0o600);
-    try {
-      fs.writeSync(fd, `${hexKey}\n`, 0, "utf8");
-    } finally {
-      fs.closeSync(fd);
-    }
-    ensureSecureKeyFilePermissions(resolvedKeyFile);
-    return generated;
+    fd = fs.openSync(resolvedKeyFile, openFlags);
   } catch (err) {
-    generated.fill(0);
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === "EEXIST") {
-      ensureSecureKeyFilePermissions(resolvedKeyFile);
-      const content = fs.readFileSync(resolvedKeyFile, "utf8");
-      return parseKeyMaterial(content);
+    if (code === "ENOENT") {
+      return null;
     }
     if (code === "ELOOP") {
       throw new SecurityConfigError(
@@ -146,23 +118,160 @@ export function loadOrCreateMasterKey(keyFile: string): Buffer {
         "Key file must not be a symbolic link."
       );
     }
+    if (code === "EISDIR") {
+      throw new SecurityConfigError(
+        "INVALID_KEY_FILE",
+        "Key file path points to a directory instead of a regular file."
+      );
+    }
     throw err;
+  }
+
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new SecurityConfigError(
+        "INVALID_KEY_FILE",
+        "Key file path must point to a regular file."
+      );
+    }
+    if (stat.size > MAX_KEY_FILE_BYTES) {
+      throw new SecurityConfigError(
+        "INVALID_KEY_FILE",
+        `Key file exceeds maximum allowed size (${MAX_KEY_FILE_BYTES} bytes).`
+      );
+    }
+
+    // Fail-closed POSIX owner & 0600 enforcement on the open descriptor
+    ensureSecureKeyFilePermissions(resolvedKeyFile, fd);
+
+    const buf = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < stat.size) {
+      const read = fs.readSync(fd, buf, offset, stat.size - offset, offset);
+      if (read === 0) break;
+      offset += read;
+    }
+    const content = buf.subarray(0, offset).toString("utf8");
+    buf.fill(0);
+    return parseKeyMaterial(content);
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
 /**
+ * Loads an existing 32-byte master key (via O_RDONLY | O_NOFOLLOW + fstat + fchmod)
+ * or atomically creates one via write-temp -> fsync -> link() (non-overwriting).
+ * Refuses symlinked directories, symlinked key files, directory hijacking, and
+ * non-owner/world-readable permissions (fail-closed on POSIX).
+ */
+export function loadOrCreateMasterKey(keyFile: string): Buffer {
+  const resolvedKeyFile = path.resolve(keyFile);
+  const keyDir = path.dirname(resolvedKeyFile);
+  const canonicalKeyDir = ensureSecureKeyDir(keyDir);
+  const canonicalKeyFile = path.join(
+    canonicalKeyDir,
+    path.basename(resolvedKeyFile)
+  );
+
+  // Reject symlinked target even before openSync on platforms where O_NOFOLLOW might differ
+  try {
+    const preStat = fs.lstatSync(canonicalKeyFile);
+    if (preStat.isSymbolicLink()) {
+      throw new SecurityConfigError(
+        "SYMLINK_KEY_FILE_FORBIDDEN",
+        "Key file must not be a symbolic link."
+      );
+    }
+    if (preStat.isDirectory()) {
+      throw new SecurityConfigError(
+        "INVALID_KEY_FILE",
+        "Key file path points to a directory instead of a regular file."
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const existing = tryReadExistingKeyFile(canonicalKeyFile);
+  if (existing !== null) {
+    return existing;
+  }
+
+  const generated = crypto.randomBytes(MASTER_KEY_BYTES);
+  const hexKey = generated.toString("hex");
+  const tmpName = `.master.key.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+  const tmpPath = path.join(canonicalKeyDir, tmpName);
+  const createFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  let linked = false;
+  try {
+    const tmpFd = fs.openSync(tmpPath, createFlags, 0o600);
+    try {
+      ensureSecureKeyFilePermissions(tmpPath, tmpFd);
+      fs.writeSync(tmpFd, `${hexKey}\n`, 0, "utf8");
+      fs.fsyncSync(tmpFd);
+    } finally {
+      fs.closeSync(tmpFd);
+    }
+
+    try {
+      // Atomic publish that never overwrites an existing key file
+      fs.linkSync(tmpPath, canonicalKeyFile);
+      linked = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") {
+        generated.fill(0);
+        // Brief retry loop in case a racing creator just linked the file
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const raced = tryReadExistingKeyFile(canonicalKeyFile);
+          if (raced !== null) {
+            return raced;
+          }
+          sleepSyncMs(15);
+        }
+        throw new SecurityConfigError(
+          "KEY_FILE_RACE_FAILED",
+          "Key file existed during creation race but could not be read."
+        );
+      }
+      throw err;
+    }
+  } finally {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Temp file already cleaned up or never created
+    }
+  }
+
+  if (linked) {
+    ensureSecureKeyFilePermissions(canonicalKeyFile);
+  }
+  return generated;
+}
+
+/**
  * Derives a domain-separated 32-byte subkey using HKDF-SHA256.
+ * Strictly validates that `context` is an exact member of `SUBKEY_CONTEXTS`.
  */
 export function deriveSubKey(
   masterKey: Buffer,
-  context: SubKeyContext | string
+  context: SubKeyContext
 ): Buffer {
   assertKeyBuffer(masterKey, "masterKey");
-  const cleanContext = context.trim();
-  if (!cleanContext) {
+  if (typeof context !== "string" || !SUBKEY_CONTEXT_SET.has(context)) {
     throw new SecurityConfigError(
       "INVALID_HKDF_CONTEXT",
-      "HKDF subkey derivation context must be a non-empty string."
+      `Unsupported HKDF subkey derivation context: "${String(context)}".`
     );
   }
 
@@ -170,7 +279,7 @@ export function deriveSubKey(
     "sha256",
     masterKey,
     HKDF_SALT,
-    Buffer.from(`sealdock:subkey:${cleanContext}`, "utf8"),
+    Buffer.from(`sealdock:subkey:${context}`, "utf8"),
     MASTER_KEY_BYTES
   );
   return Buffer.from(derived);
@@ -294,10 +403,7 @@ export function signHitlCallbackToken(
   if (!APPROVAL_DECISIONS.includes(payload.decision)) {
     throw new Error(`Unsupported HITL approval decision: ${payload.decision}`);
   }
-  if (
-    !Number.isInteger(payload.expiresAtSec) ||
-    payload.expiresAtSec <= 0
-  ) {
+  if (!Number.isInteger(payload.expiresAtSec) || payload.expiresAtSec <= 0) {
     throw new Error("expiresAtSec must be a positive integer Unix timestamp");
   }
 

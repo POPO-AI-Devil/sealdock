@@ -34,10 +34,22 @@ function lstatSafe(targetPath: string): fs.Stats | null {
   }
 }
 
+function statBigIntSafe(targetPath: string): fs.BigIntStats | null {
+  try {
+    return fs.statSync(targetPath, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return null;
+    }
+    throw err;
+  }
+}
+
 /**
- * Resolves a path to its canonical real path even when trailing segments do not yet exist,
- * AND resolves dangling symlinks along the path so symlink traversal into forbidden
- * directories is detected before any directory or file is created.
+ * Resolves a path to its canonical native real path (preserving disk case on
+ * case-insensitive filesystems such as APFS) even when trailing segments do not
+ * yet exist, and resolves dangling symlinks along the path.
  */
 export function resolveCanonicalPath(
   targetPath: string,
@@ -63,7 +75,7 @@ export function resolveCanonicalPath(
         const rebuilt = path.join(resolvedTarget, ...segments);
         return resolveCanonicalPath(rebuilt, depth + 1);
       }
-      const realBase = fs.realpathSync(cursor);
+      const realBase = fs.realpathSync.native(cursor);
       return path.join(realBase, ...segments);
     }
 
@@ -78,13 +90,72 @@ export function resolveCanonicalPath(
 
 function isSameOrInside(candidate: string, parentDir: string): boolean {
   const rel = path.relative(parentDir, candidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return (
+    rel === "" ||
+    !(
+      rel === ".." ||
+      rel.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(rel)
+    )
+  );
+}
+
+function collectAncestorDeviceInodes(startPath: string): Set<string> {
+  const ids = new Set<string>();
+  let cursor = path.resolve(startPath);
+  while (true) {
+    const st = statBigIntSafe(cursor);
+    if (st !== null) {
+      ids.add(`${st.dev.toString()}:${st.ino.toString()}`);
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      break;
+    }
+    cursor = parent;
+  }
+  return ids;
+}
+
+/**
+ * Walks existing ancestors of both paths and verifies neither directory's
+ * (st_dev, st_ino) appears in the other's ancestor chain.
+ * Blocks case-variant collisions, bind mounts, and hard-linked directory aliases.
+ */
+export function assertDisjointDeviceInodes(
+  dataDir: string,
+  keyDir: string
+): void {
+  const dataStat = statBigIntSafe(dataDir);
+  const keyStat = statBigIntSafe(keyDir);
+
+  if (dataStat !== null) {
+    const dataId = `${dataStat.dev.toString()}:${dataStat.ino.toString()}`;
+    const keyAncestors = collectAncestorDeviceInodes(keyDir);
+    if (keyAncestors.has(dataId)) {
+      throw new SecurityConfigError(
+        "KEY_DATA_ISOLATION_VIOLATION",
+        "Security policy violation: keyDir resolves to or resides inside dataDir (matched device/inode)."
+      );
+    }
+  }
+
+  if (keyStat !== null) {
+    const keyId = `${keyStat.dev.toString()}:${keyStat.ino.toString()}`;
+    const dataAncestors = collectAncestorDeviceInodes(dataDir);
+    if (dataAncestors.has(keyId)) {
+      throw new SecurityConfigError(
+        "KEY_DATA_ISOLATION_VIOLATION",
+        "Security policy violation: dataDir resolves to or resides inside keyDir (matched device/inode)."
+      );
+    }
+  }
 }
 
 /**
  * Strictly asserts that dataDir and keyDir are mutually disjoint:
- * neither may equal or reside inside the other, even through symlinks or
- * not-yet-created subdirectories.
+ * neither may equal or reside inside the other, even through `..`-prefixed names,
+ * case-insensitive filesystem aliases, symlinks, bind mounts, or not-yet-created subdirectories.
  */
 export function assertKeyDataIsolation(
   dataDirInput: string,
@@ -110,6 +181,7 @@ export function assertKeyDataIsolation(
   const dataDir = resolveCanonicalPath(rawData);
   const keyDir = resolveCanonicalPath(rawKey);
 
+  // Exact path containment check
   if (isSameOrInside(keyDir, dataDir) || isSameOrInside(dataDir, keyDir)) {
     throw new SecurityConfigError(
       "KEY_DATA_ISOLATION_VIOLATION",
@@ -117,27 +189,101 @@ export function assertKeyDataIsolation(
     );
   }
 
+  // Case-insensitive path containment check (protects APFS/NTFS/SMB/Docker Desktop mounts
+  // even before either directory exists on disk)
+  const lowerData = dataDir.toLowerCase();
+  const lowerKey = keyDir.toLowerCase();
+  if (
+    isSameOrInside(lowerKey, lowerData) ||
+    isSameOrInside(lowerData, lowerKey)
+  ) {
+    throw new SecurityConfigError(
+      "KEY_DATA_ISOLATION_VIOLATION",
+      "Security policy violation: keyDir and dataDir overlap under case-insensitive path comparison."
+    );
+  }
+
+  // Device/inode ancestor check for any already-existing paths
+  assertDisjointDeviceInodes(dataDir, keyDir);
+
   return { dataDir, keyDir };
 }
 
 /**
- * Ensures keyDir exists as a real (non-symlink) directory with 0700 permissions.
+ * Enforces owner-only POSIX permissions and verifies ownership + final mode bits.
+ * Fail-closed on POSIX platforms; chmod errors are only tolerated on win32.
  */
-export function ensureSecureKeyDir(keyDirInput: string): string {
-  const absolute = path.resolve(keyDirInput);
+export function enforcePosixModeAndOwner(
+  targetPath: string,
+  expectedMode: 0o700 | 0o600,
+  fd?: number
+): void {
+  if (process.platform === "win32") {
+    try {
+      if (fd !== undefined) {
+        fs.fchmodSync(fd, expectedMode);
+      } else {
+        fs.chmodSync(targetPath, expectedMode);
+      }
+    } catch {
+      // Windows filesystems do not enforce POSIX mode bits
+    }
+    return;
+  }
+
+  try {
+    if (fd !== undefined) {
+      fs.fchmodSync(fd, expectedMode);
+    } else {
+      fs.chmodSync(targetPath, expectedMode);
+    }
+  } catch (err) {
+    throw new SecurityConfigError(
+      "INSECURE_PERMISSIONS",
+      `Failed to enforce 0${expectedMode.toString(8)} permissions on "${targetPath}": ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+
+  const stat =
+    fd !== undefined ? fs.fstatSync(fd) : fs.lstatSync(targetPath);
+
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    throw new SecurityConfigError(
+      "UNTRUSTED_PATH_OWNER",
+      `Refusing to use "${targetPath}": owned by uid ${stat.uid}, expected current uid ${process.getuid()}.`
+    );
+  }
+
+  if ((stat.mode & 0o077) !== 0) {
+    throw new SecurityConfigError(
+      "INSECURE_PERMISSIONS",
+      `Refusing to use "${targetPath}": permissions 0${(stat.mode & 0o777).toString(8)} expose group/other access.`
+    );
+  }
+}
+
+function ensurePrivateDirectory(
+  dirInput: string,
+  label: "key" | "data"
+): string {
+  const absolute = path.resolve(dirInput);
   const existing = lstatSafe(absolute);
 
   if (existing !== null) {
     if (existing.isSymbolicLink()) {
       throw new SecurityConfigError(
-        "SYMLINK_KEY_DIR_FORBIDDEN",
-        "Key directory must not be a symbolic link."
+        label === "key"
+          ? "SYMLINK_KEY_DIR_FORBIDDEN"
+          : "SYMLINK_DATA_DIR_FORBIDDEN",
+        `${label === "key" ? "Key" : "Data"} directory must not be a symbolic link.`
       );
     }
     if (!existing.isDirectory()) {
       throw new SecurityConfigError(
-        "INVALID_KEY_DIR",
-        "Key directory path exists and is not a directory."
+        label === "key" ? "INVALID_KEY_DIR" : "INVALID_DATA_DIR",
+        `${label === "key" ? "Key" : "Data"} directory path exists and is not a directory.`
       );
     }
   } else {
@@ -147,33 +293,48 @@ export function ensureSecureKeyDir(keyDirInput: string): string {
   const postStat = fs.lstatSync(absolute);
   if (postStat.isSymbolicLink() || !postStat.isDirectory()) {
     throw new SecurityConfigError(
-      "INVALID_KEY_DIR",
-      "Key directory must be a regular directory."
+      label === "key" ? "INVALID_KEY_DIR" : "INVALID_DATA_DIR",
+      `${label === "key" ? "Key" : "Data"} directory must be a regular directory.`
     );
   }
 
-  try {
-    fs.chmodSync(absolute, 0o700);
-  } catch {
-    // Ignore on filesystems without POSIX chmod support
-  }
-
-  return fs.realpathSync(absolute);
+  enforcePosixModeAndOwner(absolute, 0o700);
+  return fs.realpathSync.native(absolute);
 }
 
 /**
- * Validates that an existing key file is a regular non-symlink file and enforces 0600 permissions.
+ * Ensures keyDir exists as a real (non-symlink) directory owned by the current user
+ * with strict 0700 permissions (fail-closed on POSIX).
  */
-export function ensureSecureKeyFilePermissions(keyFileInput: string): void {
+export function ensureSecureKeyDir(keyDirInput: string): string {
+  return ensurePrivateDirectory(keyDirInput, "key");
+}
+
+/**
+ * Ensures dataDir exists as a real (non-symlink) directory owned by the current user
+ * with strict 0700 permissions (fail-closed on POSIX).
+ */
+export function ensureSecureDataDir(dataDirInput: string): string {
+  return ensurePrivateDirectory(dataDirInput, "data");
+}
+
+/**
+ * Validates that an existing key file is a regular non-symlink file owned by the
+ * current user with strict 0600 permissions (fail-closed on POSIX).
+ */
+export function ensureSecureKeyFilePermissions(
+  keyFileInput: string,
+  fd?: number
+): void {
   const absolute = path.resolve(keyFileInput);
-  const stat = lstatSafe(absolute);
+  const stat = fd !== undefined ? fs.fstatSync(fd) : lstatSafe(absolute);
   if (stat === null) {
     throw new SecurityConfigError(
       "MISSING_KEY_FILE",
       "Key file does not exist."
     );
   }
-  if (stat.isSymbolicLink()) {
+  if (fd === undefined && stat.isSymbolicLink()) {
     throw new SecurityConfigError(
       "SYMLINK_KEY_FILE_FORBIDDEN",
       "Key file must not be a symbolic link."
@@ -185,11 +346,7 @@ export function ensureSecureKeyFilePermissions(keyFileInput: string): void {
       "Key file path must point to a regular file."
     );
   }
-  try {
-    fs.chmodSync(absolute, 0o600);
-  } catch {
-    // Ignore on filesystems without POSIX chmod support
-  }
+  enforcePosixModeAndOwner(absolute, 0o600, fd);
 }
 
 export function getDefaultStoragePaths(

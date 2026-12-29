@@ -6,6 +6,7 @@ import type { LookupFunction } from "node:net";
 export const SSRF_DEFAULT_TIMEOUT_MS = 10_000;
 export const SSRF_MAX_URL_LENGTH = 2048;
 export const SSRF_DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
+export const NOTIFICATION_DEFAULT_ALLOWED_PORTS: readonly number[] = [443];
 
 export class SsrfBlockedError extends Error {
   public readonly code = "SSRF_BLOCKED";
@@ -29,6 +30,11 @@ export interface SsrfPolicyOptions {
    * Notification channels MUST NEVER enable this option (enforced by safeNotificationRequest).
    */
   allowLocalhostLoopback?: boolean;
+  /**
+   * Optional explicit port allowlist (e.g. [443] for notification channels).
+   * When provided, any target port not in this list is rejected.
+   */
+  allowedPorts?: readonly number[];
 }
 
 export interface PinnedHttpsRequestOptions extends SsrfPolicyOptions {
@@ -71,6 +77,13 @@ const ALWAYS_BLOCKED_HOSTNAMES = new Set([
   "fd00:ec2::254",
 ]);
 
+const FORBIDDEN_CALLER_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+]);
+
 const NUMERIC_OR_OBFUSCATED_IPV4_RE =
   /^(?:(?:\d+|0x[0-9a-f]+)\.)*(?:\d+|0x[0-9a-f]+)$/i;
 const VALID_HOSTNAME_RE =
@@ -102,6 +115,7 @@ function isBlockedIpv4Bytes(
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
   if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 deprecated 6to4 relay anycast (RFC 7526)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
   if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
@@ -210,14 +224,19 @@ function extractEmbeddedIpv4FromIpv6(
   return null;
 }
 
+/**
+ * Strict IPv6 allowlist policy:
+ * - Only permits ::1 when allowLoopback is explicitly true.
+ * - Otherwise ONLY permits Global Unicast 2000::/3, excluding all IANA
+ *   special-purpose / documentation / benchmarking / tunneling / deprecated ranges.
+ * Automatically blocks ::/8, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 5f00::/16,
+ * fc00::/7 (incl. fd00:ec2::254), fe80::/10, fec0::/10, ff00::/8, etc.
+ */
 function isBlockedIpv6Groups(
   groups: number[],
   allowLoopback = false
 ): boolean {
-  // :: unspecified
-  if (groups.every((g) => g === 0)) return true;
-
-  // ::1 loopback
+  // ::1 loopback (explicitly allowed only for local MCP when opted in)
   if (
     groups[0] === 0 &&
     groups[1] === 0 &&
@@ -240,15 +259,20 @@ function isBlockedIpv6Groups(
 
   const g0 = groups[0]!;
   const g1 = groups[1]!;
+  const g2 = groups[2]!;
 
-  if (g0 === 0x0064 && g1 === 0xff9b && groups[2] === 0x0001) return true; // 64:ff9b:1::/48 RFC 8215 local-use NAT64
-  if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA (includes AWS fd00:ec2::254)
-  if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
-  if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-  if (g0 === 0x0100 && g1 === 0) return true; // 100::/64 discard
-  if (g0 === 0x2001 && g1 === 0x0db8) return true; // 2001:db8::/32 documentation
+  // Allowlist: MUST be inside Global Unicast 2000::/3 (0x2000 - 0x3fff)
+  if ((g0 & 0xe000) !== 0x2000) {
+    return true;
+  }
+
+  // Exclude special-purpose sub-ranges inside 2000::/3
   if (g0 === 0x2001 && g1 === 0x0000) return true; // 2001::/32 Teredo
+  if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return true; // 2001:2::/48 BMWG benchmarking (RFC 5180)
+  if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return true; // 2001:10::/28 ORCHID (RFC 4843)
+  if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0020) return true; // 2001:20::/28 ORCHIDv2 (RFC 7343)
+  if (g0 === 0x2001 && g1 === 0x0db8) return true; // 2001:db8::/32 Documentation (RFC 3849)
+  if (g0 === 0x3fff && (g1 & 0xf000) === 0x0000) return true; // 3fff::/20 Documentation (RFC 9637)
 
   return false;
 }
@@ -291,7 +315,7 @@ function extractRawAuthorityHost(rawUrl: string): string | null {
 }
 
 /**
- * Synchronously validates an HTTPS-only URL against SSRF rules.
+ * Synchronously validates an HTTPS-only URL against SSRF and optional port allowlist rules.
  */
 export function assertSafeHttpsUrl(
   rawUrl: string,
@@ -329,10 +353,16 @@ export function assertSafeHttpsUrl(
     );
   }
 
-  if (parsed.port) {
-    const portNum = Number(parsed.port);
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      throw new SsrfBlockedError("Target URL port is invalid.");
+  const effectivePort = parsed.port ? Number(parsed.port) : 443;
+  if (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535) {
+    throw new SsrfBlockedError("Target URL port is invalid.");
+  }
+
+  if (options.allowedPorts !== undefined) {
+    if (!options.allowedPorts.includes(effectivePort)) {
+      throw new SsrfBlockedError(
+        `Target port ${effectivePort} is not permitted by SSRF port allowlist.`
+      );
     }
   }
 
@@ -408,6 +438,7 @@ export async function resolveAndValidateHttpsUrl(
   const allowLoopback = options.allowLocalhostLoopback === true;
   const url = assertSafeHttpsUrl(rawUrl, {
     allowLocalhostLoopback: allowLoopback,
+    allowedPorts: options.allowedPorts,
   });
   const host = url.hostname
     .trim()
@@ -474,7 +505,8 @@ function toBuffer(
 
 /**
  * Performs an HTTPS-only DNS-pinned request using node:https custom `lookup`
- * to eliminate DNS Rebinding TOCTOU races and forbids all 3xx redirects.
+ * to eliminate DNS Rebinding TOCTOU races, strips caller Host/Content-Length/
+ * Transfer-Encoding/Connection overrides, and forbids all 3xx redirects.
  */
 export async function pinnedHttpsRequest(
   rawUrl: string,
@@ -531,14 +563,17 @@ export async function pinnedHttpsRequest(
   };
 
   const bodyBuffer = toBuffer(init.body);
-  const headers: Record<string, string> = { ...(init.headers ?? {}) };
-  if (!Object.keys(headers).some((k) => k.toLowerCase() === "host")) {
-    headers.Host = url.host;
+  // Strip caller-supplied framing/routing headers (anti-domain-fronting & anti-smuggling)
+  const headers: Record<string, string> = {};
+  if (init.headers) {
+    for (const [key, value] of Object.entries(init.headers)) {
+      if (!FORBIDDEN_CALLER_HEADERS.has(key.toLowerCase())) {
+        headers[key] = value;
+      }
+    }
   }
-  if (
-    bodyBuffer !== null &&
-    !Object.keys(headers).some((k) => k.toLowerCase() === "content-length")
-  ) {
+  headers.Host = url.host;
+  if (bodyBuffer !== null) {
     headers["Content-Length"] = String(bodyBuffer.byteLength);
   }
 
@@ -650,7 +685,8 @@ export async function pinnedHttpsRequest(
 }
 
 /**
- * Notification-channel wrapper that permanently disables loopback access.
+ * Notification-channel wrapper that permanently disables loopback access and
+ * restricts outbound ports to 443 by default (unless an explicit allowlist is supplied).
  */
 export async function safeNotificationRequest(
   rawUrl: string,
@@ -660,5 +696,6 @@ export async function safeNotificationRequest(
   return pinnedHttpsRequest(rawUrl, init, {
     ...options,
     allowLocalhostLoopback: false,
+    allowedPorts: options.allowedPorts ?? NOTIFICATION_DEFAULT_ALLOWED_PORTS,
   });
 }
