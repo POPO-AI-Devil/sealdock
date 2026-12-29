@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { sanitizeDisplayText } from "../lib/sanitize.js";
 import type {
   ApprovalDecision,
   ApprovalItem,
@@ -11,17 +12,21 @@ import {
   CheckCircleIcon,
   CopyIcon,
   PlusIcon,
+  RefreshIcon,
   ShieldCheckIcon,
 } from "./Icons.js";
+import { SafeText } from "./SafeText.js";
 import { SegmentedControl } from "./SegmentedControl.js";
 
-interface ApprovalsViewProps {
+export interface ApprovalsViewProps {
   mode: RuntimeMode;
   summary: TriageSummary;
   approvals: ApprovalItem[];
   killSwitchActive: boolean;
   nowMs: number;
   selectedId: string | null;
+  loadError?: string;
+  onRetry?: () => void;
   onSelect: (id: string) => void;
   onDecide: (
     id: string,
@@ -105,6 +110,62 @@ function formatTime(ts: number | null): string {
   });
 }
 
+function inspectApprovalDisplay(item: ApprovalItem) {
+  const args = sanitizeDisplayText(item.argsPreview, {
+    preserveNewlines: true,
+    maxLength: 4096,
+  });
+  const badge = sanitizeDisplayText(item.summaryBadge, {
+    preserveNewlines: false,
+    maxLength: 512,
+  });
+  const server = sanitizeDisplayText(item.serverSlug, {
+    preserveNewlines: false,
+    maxLength: 128,
+  });
+  const tool = sanitizeDisplayText(item.toolName, {
+    preserveNewlines: false,
+    maxLength: 128,
+  });
+  const reason = sanitizeDisplayText(item.reason, {
+    preserveNewlines: false,
+    maxLength: 512,
+  });
+  const agent = sanitizeDisplayText(item.agentId, {
+    preserveNewlines: false,
+    maxLength: 128,
+  });
+
+  const clientEscapedCount =
+    args.escapedCount +
+    badge.escapedCount +
+    server.escapedCount +
+    tool.escapedCount +
+    reason.escapedCount +
+    agent.escapedCount;
+
+  const totalEscaped = Math.max(item.escapedControlCount, clientEscapedCount);
+  const isTruncated = item.truncated || args.truncated;
+  const is15mLocked =
+    item.hasAnomalies ||
+    item.keyCollisions.length > 0 ||
+    item.escapedControlCount > 0 ||
+    clientEscapedCount > 0 ||
+    isTruncated;
+
+  return {
+    argsText: args.text,
+    badgeText: badge.text,
+    serverText: server.text,
+    toolText: tool.text,
+    reasonText: reason.text,
+    agentText: agent.text,
+    totalEscaped,
+    isTruncated,
+    is15mLocked,
+  };
+}
+
 export function ApprovalsView({
   mode,
   summary,
@@ -112,6 +173,8 @@ export function ApprovalsView({
   killSwitchActive,
   nowMs,
   selectedId,
+  loadError,
+  onRetry,
   onSelect,
   onDecide,
   onSimulateCall,
@@ -122,8 +185,15 @@ export function ApprovalsView({
   );
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const pending = approvals.filter((a) => a.status === "pending");
-  const resolved = approvals.filter((a) => a.status !== "pending");
+  const effectiveStatus = (item: ApprovalItem): ApprovalItem["status"] => {
+    if (item.status === "pending" && item.expiresAt <= nowMs) {
+      return "expired";
+    }
+    return item.status;
+  };
+
+  const pending = approvals.filter((a) => effectiveStatus(a) === "pending");
+  const resolved = approvals.filter((a) => effectiveStatus(a) !== "pending");
 
   const activeItem =
     approvals.find((a) => a.id === selectedId) ??
@@ -138,7 +208,7 @@ export function ApprovalsView({
   }, [selectedId, activeItem, onSelect]);
 
   const computeRemainingSec = (item: ApprovalItem): number => {
-    if (item.status !== "pending") return 0;
+    if (effectiveStatus(item) !== "pending") return 0;
     return Math.max(0, Math.ceil((item.expiresAt - nowMs) / 1000));
   };
 
@@ -164,6 +234,12 @@ export function ApprovalsView({
     }
   };
 
+  const activeDisplay = activeItem ? inspectApprovalDisplay(activeItem) : null;
+  const activeStatus = activeItem ? effectiveStatus(activeItem) : null;
+  const activeRemaining = activeItem ? computeRemainingSec(activeItem) : 0;
+  const activeIsPending = activeStatus === "pending" && activeRemaining > 0;
+  const isPhonePreviewInteractive = mode === "demo";
+
   return (
     <div className="flex flex-col gap-4">
       {/* Summary Metric Strip */}
@@ -174,7 +250,7 @@ export function ApprovalsView({
           </div>
           <div className="mt-1 flex items-baseline gap-2">
             <span className="sd-tabular text-xl font-semibold tracking-tight text-[var(--sd-text)]">
-              {pending.length}
+              {loadError ? "—" : pending.length}
             </span>
             <span className="text-xs text-[var(--sd-text-2)]">
               每 5s 发送心跳防 Agent 超时
@@ -209,6 +285,36 @@ export function ApprovalsView({
         </div>
       </div>
 
+      {/* Fail-Closed Section Load Error */}
+      {loadError && (
+        <div
+          className="sd-alert-danger flex flex-wrap items-center justify-between gap-3"
+          role="alert"
+        >
+          <div className="flex items-start gap-2 text-xs">
+            <AlertTriangleIcon size={16} className="mt-0.5 shrink-0" />
+            <div>
+              <div className="font-semibold">
+                待审批队列加载失败（Fail-Closed）
+              </div>
+              <div className="mt-0.5">
+                无法获取真实审批状态（{loadError}），系统不会将其视为“队列已清空”。
+              </div>
+            </div>
+          </div>
+          {onRetry && (
+            <button
+              type="button"
+              className="sd-btn sd-btn-surface sd-btn-sm"
+              onClick={onRetry}
+            >
+              <RefreshIcon size={14} />
+              <span>重试加载</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Main 3-Zone Approval Workbench */}
       <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(260px,0.92fr)_minmax(360px,1.28fr)_330px]">
         {/* Left Column: Pending & Resolved Queue */}
@@ -234,8 +340,12 @@ export function ApprovalsView({
             )}
           </div>
 
-          {pending.length === 0 ? (
-            <div className="sd-card text-center py-8">
+          {loadError ? (
+            <div className="sd-card py-8 text-center text-xs text-[var(--sd-danger-text)]">
+              队列数据暂不可用，请点击上方「重试加载」。
+            </div>
+          ) : pending.length === 0 ? (
+            <div className="sd-card py-8 text-center">
               <div className="mx-auto mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-[var(--sd-ok-bg)] text-[var(--sd-ok-text)]">
                 <CheckCircleIcon size={20} />
               </div>
@@ -256,6 +366,7 @@ export function ApprovalsView({
                 );
                 const risk = riskMeta(item.riskLevel);
                 const isSelected = activeItem?.id === item.id;
+                const disp = inspectApprovalDisplay(item);
                 return (
                   <button
                     key={item.id}
@@ -267,32 +378,44 @@ export function ApprovalsView({
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <span className={`sd-tag ${risk.toneClass}`}>
                           {risk.badge}
                         </span>
-                        <span className="sd-tag sd-tag-neutral">
-                          {item.agentId}
+                        <span
+                          className="sd-tag sd-tag-neutral max-w-[140px] truncate"
+                          title={disp.agentText}
+                        >
+                          {disp.agentText}
                         </span>
                       </div>
-                      <span className="sd-mono sd-tabular text-xs font-medium text-[var(--sd-text-2)]">
+                      <span className="sd-mono sd-tabular shrink-0 text-xs font-medium text-[var(--sd-text-2)]">
                         {remaining}s / {item.ttlSeconds}s
                       </span>
                     </div>
 
                     <div className="mt-2 flex items-center justify-between gap-2">
-                      <span className="sd-mono truncate text-sm font-semibold text-[var(--sd-text)]">
-                        {item.serverSlug}.{item.toolName}
+                      <span
+                        className="sd-mono truncate text-sm font-semibold text-[var(--sd-text)]"
+                        title={`${disp.serverText}.${disp.toolText}`}
+                      >
+                        {disp.serverText}.{disp.toolText}
                       </span>
                       <span className="sd-mono shrink-0 text-xs text-[var(--sd-text-3)]">
                         #{item.id}
                       </span>
                     </div>
 
-                    {item.hasAnomalies && (
-                      <div className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-[var(--sd-danger-border)] bg-[var(--sd-danger-bg)] px-2 py-0.5 text-xs font-semibold text-[var(--sd-danger-text)]">
+                    {disp.is15mLocked && (
+                      <div className="mt-2 inline-flex flex-wrap items-center gap-1.5 rounded-md border border-[var(--sd-danger-border)] bg-[var(--sd-danger-bg)] px-2 py-0.5 text-xs font-semibold text-[var(--sd-danger-text)]">
                         <AlertTriangleIcon size={13} />
-                        <span>KEY COLLISION / ANOMALY</span>
+                        <span>
+                          {item.hasAnomalies || item.keyCollisions.length > 0
+                            ? "KEY COLLISION / ANOMALY"
+                            : disp.isTruncated
+                              ? "参数截断 · 锁定批量放行"
+                              : `已转义 ${disp.totalEscaped} 处异常字符`}
+                        </span>
                       </div>
                     )}
 
@@ -324,8 +447,9 @@ export function ApprovalsView({
               </div>
               <div className="sd-inset-list">
                 {resolved.slice(0, 6).map((item) => {
-                  const st = statusMeta(item.status);
+                  const st = statusMeta(effectiveStatus(item));
                   const isSel = activeItem?.id === item.id;
+                  const disp = inspectApprovalDisplay(item);
                   return (
                     <button
                       key={item.id}
@@ -337,10 +461,10 @@ export function ApprovalsView({
                     >
                       <div className="min-w-0 flex-1">
                         <div className="sd-mono truncate text-xs font-semibold text-[var(--sd-text)]">
-                          {item.serverSlug}.{item.toolName}
+                          {disp.serverText}.{disp.toolText}
                         </div>
-                        <div className="mt-0.5 text-xs text-[var(--sd-text-3)]">
-                          {item.agentId} · {item.decidedChannel ?? "Web"} ·{" "}
+                        <div className="mt-0.5 truncate text-xs text-[var(--sd-text-3)]">
+                          {disp.agentText} · {item.decidedChannel ?? "Fail-Closed"} ·{" "}
                           <span className="sd-tabular">
                             {formatTime(item.decidedAt)}
                           </span>
@@ -359,7 +483,7 @@ export function ApprovalsView({
 
         {/* Center Column: Isolated Structured Read-Only Detail Card */}
         <section aria-label="审批详情卡">
-          {!activeItem ? (
+          {!activeItem || !activeDisplay || !activeStatus ? (
             <div className="sd-card py-12 text-center text-sm text-[var(--sd-text-2)]">
               请选择左侧审批单查看结构化详情。
             </div>
@@ -381,24 +505,27 @@ export function ApprovalsView({
                   </span>
                 </div>
 
-                <h3 className="sd-mono mt-2 mb-1 text-base font-semibold tracking-tight text-[var(--sd-text)]">
-                  {activeItem.serverSlug}.{activeItem.toolName}
+                <h3 className="sd-mono mt-2 mb-1 break-all text-base font-semibold tracking-tight text-[var(--sd-text)]">
+                  {activeDisplay.serverText}.{activeDisplay.toolText}
                 </h3>
-                <p className="m-0 text-xs text-[var(--sd-text-2)]">
-                  {activeItem.reason}
+                <p className="m-0 break-words text-xs text-[var(--sd-text-2)]">
+                  {activeDisplay.reasonText}
                 </p>
 
                 <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-[var(--sd-border)] pt-3 text-xs sm:grid-cols-4">
-                  <div>
+                  <div className="min-w-0">
                     <dt className="text-[var(--sd-text-3)]">调用 Agent</dt>
-                    <dd className="m-0 mt-0.5 font-semibold text-[var(--sd-text)]">
-                      {activeItem.agentId}
+                    <dd
+                      className="m-0 mt-0.5 truncate font-semibold text-[var(--sd-text)]"
+                      title={activeDisplay.agentText}
+                    >
+                      {activeDisplay.agentText}
                     </dd>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <dt className="text-[var(--sd-text-3)]">目标 Server</dt>
-                    <dd className="sd-mono m-0 mt-0.5 font-semibold text-[var(--sd-text)]">
-                      {activeItem.serverSlug}
+                    <dd className="sd-mono m-0 mt-0.5 truncate font-semibold text-[var(--sd-text)]">
+                      {activeDisplay.serverText}
                     </dd>
                   </div>
                   <div>
@@ -410,26 +537,31 @@ export function ApprovalsView({
                   <div>
                     <dt className="text-[var(--sd-text-3)]">剩余保活</dt>
                     <dd className="sd-mono sd-tabular m-0 mt-0.5 font-semibold text-[var(--sd-text)]">
-                      {activeItem.status === "pending"
-                        ? `${computeRemainingSec(activeItem)}s / ${activeItem.ttlSeconds}s`
-                        : statusMeta(activeItem.status).label}
+                      {activeIsPending
+                        ? `${activeRemaining}s / ${activeItem.ttlSeconds}s`
+                        : statusMeta(activeStatus).label}
                     </dd>
                   </div>
                 </dl>
 
                 <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--sd-border)] pt-2.5 text-xs">
-                  <div className="flex min-w-0 items-center gap-1.5">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
                     <span className="shrink-0 text-[var(--sd-text-3)]">
                       args_sha256:
                     </span>
-                    <code className="sd-mono sd-tabular truncate text-[var(--sd-text)]">
+                    <code
+                      className="sd-mono sd-tabular break-all text-[var(--sd-text)]"
+                      title={activeItem.argsSha256}
+                    >
                       {activeItem.argsSha256}
                     </code>
                   </div>
                   <button
                     type="button"
-                    className="sd-btn sd-btn-surface sd-btn-sm"
-                    onClick={() => handleCopyFingerprint(activeItem.argsSha256)}
+                    className="sd-btn sd-btn-surface sd-btn-sm shrink-0"
+                    onClick={() =>
+                      void handleCopyFingerprint(activeItem.argsSha256)
+                    }
                     aria-label="复制参数 SHA-256 指纹"
                   >
                     <CopyIcon size={13} />
@@ -438,30 +570,35 @@ export function ApprovalsView({
                 </div>
               </div>
 
-              {/* Prominent Anomaly / Key Collision Banner */}
-              {activeItem.hasAnomalies && (
+              {/* Prominent Anomaly / Key Collision / Escape / Truncation Banner */}
+              {activeDisplay.is15mLocked && (
                 <div className="sd-alert-danger" role="alert">
                   <div className="flex items-start gap-2.5">
                     <AlertTriangleIcon size={18} className="mt-0.5 shrink-0" />
                     <div className="min-w-0 flex-1 text-xs leading-relaxed">
-                      <div className="font-semibold text-sm">
-                        ⚠ KEY COLLISION / ANOMALY — 检测到疑似参数混淆或控制字符注入
+                      <div className="text-sm font-semibold">
+                        ⚠ KEY COLLISION / ANOMALY — 检测到参数异常，已锁定批量放行
                       </div>
                       <p className="m-0 mt-1">
                         {activeItem.keyCollisions.length > 0 && (
                           <>
                             碰撞键名：
                             <code className="sd-mono font-semibold">
-                              {activeItem.keyCollisions.join(", ")}
+                              <SafeText
+                                value={activeItem.keyCollisions.join(", ")}
+                              />
                             </code>
                             。
                           </>
                         )}
-                        {activeItem.escapedControlCount > 0 && (
+                        {activeDisplay.totalEscaped > 0 && (
                           <>
-                            已显式转义 {activeItem.escapedControlCount}{" "}
+                            已显式转义 {activeDisplay.totalEscaped}{" "}
                             处隐藏控制字符 / Unicode BiDi 方向覆盖符。
                           </>
+                        )}
+                        {activeDisplay.isTruncated && (
+                          <>参数过长已被截断，无法完整审阅全部载荷。</>
                         )}{" "}
                         为防止 Prompt Injection 提权，系统已禁用「放行 15
                         分钟」，请逐字段核验后仅做单次批准或直接拒绝。
@@ -474,19 +611,26 @@ export function ApprovalsView({
               {/* Sanitized Monospace Untrusted Argument Payload Box */}
               <div className="sd-code-box">
                 <div className="sd-code-header">
-                  <span>{activeItem.summaryBadge}</span>
-                  <span className="sd-mono sd-tabular">
-                    只读原始参数 · {activeItem.originalByteLength} B
-                    {activeItem.truncated ? " · 已截断" : ""}
-                  </span>
+                  <span className="break-words">{activeDisplay.badgeText}</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeDisplay.totalEscaped > 0 && (
+                      <span className="sd-tag sd-tag-danger !py-0">
+                        已转义 {activeDisplay.totalEscaped} 处
+                      </span>
+                    )}
+                    <span className="sd-mono sd-tabular">
+                      只读原始参数 · {activeItem.originalByteLength} B
+                      {activeDisplay.isTruncated ? " · 已截断" : ""}
+                    </span>
+                  </div>
                 </div>
                 <pre className="sd-code-pre">
-                  <code>{activeItem.argsPreview}</code>
+                  <code>{activeDisplay.argsText}</code>
                 </pre>
               </div>
 
               {/* Decision Controls */}
-              {activeItem.status === "pending" ? (
+              {activeIsPending ? (
                 <div className="flex flex-col gap-2">
                   <div className="flex flex-wrap items-center gap-2.5">
                     <button
@@ -504,7 +648,7 @@ export function ApprovalsView({
                       仅批准本次
                     </button>
 
-                    {!activeItem.hasAnomalies && (
+                    {!activeDisplay.is15mLocked && (
                       <button
                         type="button"
                         className="sd-btn sd-btn-tinted"
@@ -533,9 +677,10 @@ export function ApprovalsView({
                     </button>
                   </div>
 
-                  {activeItem.hasAnomalies && (
+                  {activeDisplay.is15mLocked && (
                     <p className="m-0 text-xs text-[var(--sd-danger-text)]">
-                      安全锁：存在参数异常时「放行 15 分钟」已被隐藏并禁止调用。
+                      安全锁：存在参数异常、转义字符或内容截断时，「放行 15
+                      分钟」已被隐藏并禁止调用。
                     </p>
                   )}
                   {killSwitchActive && (
@@ -545,12 +690,19 @@ export function ApprovalsView({
                   )}
                 </div>
               ) : (
-                <div className="sd-alert-info text-xs">
+                <div
+                  className={`text-xs ${
+                    activeStatus === "expired"
+                      ? "sd-alert-warn"
+                      : "sd-alert-info"
+                  }`}
+                >
                   <div className="font-semibold">
-                    {statusMeta(activeItem.status).receipt}
+                    {statusMeta(activeStatus).receipt}
                   </div>
                   <div className="mt-0.5 opacity-90">
-                    审批渠道：{activeItem.decidedChannel ?? "Web 控制台"} · 时间：
+                    审批渠道：{activeItem.decidedChannel ?? "Fail-Closed 超时守卫"} ·
+                    时间：
                     <span className="sd-tabular">
                       {formatTime(activeItem.decidedAt)}
                     </span>
@@ -613,8 +765,8 @@ export function ApprovalsView({
                 </div>
                 <span className="sd-mono sd-tabular text-xs text-[var(--sd-text-2)]">
                   {activeItem
-                    ? activeItem.status === "pending"
-                      ? `${computeRemainingSec(activeItem)}s`
+                    ? activeIsPending
+                      ? `${activeRemaining}s`
                       : "已归档"
                     : "—"}
                 </span>
@@ -622,7 +774,7 @@ export function ApprovalsView({
 
               {/* Phone Body */}
               <div className="flex flex-1 flex-col gap-2.5 p-3">
-                {!activeItem ? (
+                {!activeItem || !activeDisplay || !activeStatus ? (
                   <div className="rounded-xl border border-[var(--sd-border)] bg-[var(--sd-surface-2)] p-3 text-xs text-[var(--sd-text-2)]">
                     暂无审批单预览。
                   </div>
@@ -649,44 +801,52 @@ export function ApprovalsView({
                         #{activeItem.id}
                       </span>
                       <span className="text-[var(--sd-text-3)]">调用方</span>
-                      <span className="sd-mono font-semibold text-[var(--sd-text)]">
-                        {activeItem.agentId}
+                      <span className="sd-mono truncate font-semibold text-[var(--sd-text)]">
+                        {activeDisplay.agentText}
                       </span>
                       <span className="text-[var(--sd-text-3)]">工具</span>
                       <span className="sd-mono break-all font-semibold text-[var(--sd-text)]">
-                        {activeItem.serverSlug}.{activeItem.toolName}
+                        {activeDisplay.serverText}.{activeDisplay.toolText}
                       </span>
                     </div>
 
-                    {activeItem.hasAnomalies && (
+                    {activeDisplay.is15mLocked && (
                       <div className="mt-2 rounded-lg border border-[var(--sd-danger-border)] bg-[var(--sd-danger-bg)] px-2 py-1.5 text-[11px] font-semibold text-[var(--sd-danger-text)]">
-                        ⚠ 检测到参数键名碰撞/异常字符，已禁用 15 分钟批量放行
+                        ⚠ 检测到参数异常/转义或截断，已禁用 15 分钟批量放行
                       </div>
                     )}
 
                     <pre className="sd-mono my-2 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--sd-code-border)] bg-[var(--sd-code-bg)] p-2 text-[11px] leading-snug text-[var(--sd-text)]">
                       <code>
                         {phoneChannel === "telegram"
-                          ? activeItem.argsPreview
-                          : activeItem.summaryBadge}
+                          ? activeDisplay.argsText
+                          : activeDisplay.badgeText}
                       </code>
                     </pre>
 
-                    {phoneChannel === "bark" && (
+                    {!isPhonePreviewInteractive && activeIsPending && (
+                      <p className="m-0 mb-2 rounded-md bg-[var(--sd-surface-2)] px-2 py-1 text-[11px] text-[var(--sd-text-2)]">
+                        请在手机端操作：实时模式下此处仅为只读展示，禁止伪造手机渠道签批。
+                      </p>
+                    )}
+
+                    {phoneChannel === "bark" && isPhonePreviewInteractive && (
                       <p className="m-0 mb-2 text-[11px] text-[var(--sd-text-3)]">
                         深链仅打开本确认页（禁用 GET 自动批准防系统预取），需下方 POST 确认。
                       </p>
                     )}
 
-                    {activeItem.status === "pending" ? (
+                    {activeIsPending ? (
                       <div className="grid grid-cols-2 gap-1.5">
                         <button
                           type="button"
                           className={`sd-tg-kb-btn sd-tg-kb-btn-approve ${
-                            activeItem.hasAnomalies ? "col-span-2" : ""
+                            activeDisplay.is15mLocked ? "col-span-2" : ""
                           }`}
                           disabled={
-                            busyId === activeItem.id || killSwitchActive
+                            !isPhonePreviewInteractive ||
+                            busyId === activeItem.id ||
+                            killSwitchActive
                           }
                           onClick={() =>
                             void handleDecision(
@@ -701,12 +861,14 @@ export function ApprovalsView({
                           仅批准本次
                         </button>
 
-                        {!activeItem.hasAnomalies && (
+                        {!activeDisplay.is15mLocked && (
                           <button
                             type="button"
                             className="sd-tg-kb-btn"
                             disabled={
-                              busyId === activeItem.id || killSwitchActive
+                              !isPhonePreviewInteractive ||
+                              busyId === activeItem.id ||
+                              killSwitchActive
                             }
                             onClick={() =>
                               void handleDecision(
@@ -725,7 +887,10 @@ export function ApprovalsView({
                         <button
                           type="button"
                           className="sd-tg-kb-btn sd-tg-kb-btn-deny col-span-2"
-                          disabled={busyId === activeItem.id}
+                          disabled={
+                            !isPhonePreviewInteractive ||
+                            busyId === activeItem.id
+                          }
                           onClick={() =>
                             void handleDecision(
                               activeItem,
@@ -742,10 +907,10 @@ export function ApprovalsView({
                     ) : (
                       <div className="rounded-lg border border-[var(--sd-border)] bg-[var(--sd-surface-2)] p-2.5 text-xs text-[var(--sd-text-2)]">
                         <div className="font-semibold text-[var(--sd-text)]">
-                          {statusMeta(activeItem.status).receipt}
+                          {statusMeta(activeStatus).receipt}
                         </div>
                         <div className="mt-1">
-                          渠道：{activeItem.decidedChannel ?? "Web"} ·{" "}
+                          渠道：{activeItem.decidedChannel ?? "Fail-Closed"} ·{" "}
                           <span className="sd-tabular">
                             {formatTime(activeItem.decidedAt)}
                           </span>

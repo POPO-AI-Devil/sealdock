@@ -10,12 +10,16 @@ import {
   BellIcon,
   CheckCircleIcon,
   PlusIcon,
+  RefreshIcon,
   SendIcon,
   ShieldCheckIcon,
 } from "./Icons.js";
+import { SafeText } from "./SafeText.js";
 
 interface ChannelsViewProps {
   channels: NotificationChannel[];
+  loadError?: string;
+  onRetry?: () => void;
   onToggleChannel: (channelId: string, enabled: boolean) => Promise<void>;
   onTestChannel: (channelId: string) => Promise<void>;
   onSaveChannel: (input: NewChannelInput) => Promise<void>;
@@ -43,6 +47,8 @@ function transportLabel(t: NotificationChannel["connectionType"]): string {
 
 export function ChannelsView({
   channels,
+  loadError,
+  onRetry,
   onToggleChannel,
   onTestChannel,
   onSaveChannel,
@@ -60,6 +66,13 @@ export function ChannelsView({
     provider === "wecom" ||
     provider === "slack" ||
     provider === "webhook";
+
+  const closeFormAndClear = () => {
+    setName("");
+    setEndpointUrl("");
+    setValidationError(null);
+    setShowForm(false);
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -83,9 +96,7 @@ export function ChannelsView({
         name: name.trim() || PROVIDER_LABELS[provider],
         endpointUrl: endpointUrl.trim(),
       });
-      setName("");
-      setEndpointUrl("");
-      setShowForm(false);
+      closeFormAndClear();
     } catch (err) {
       setValidationError(err instanceof Error ? err.message : "保存渠道失败。");
     } finally {
@@ -127,7 +138,9 @@ export function ChannelsView({
         <div>
           <h2 className="m-0 flex items-center gap-2 text-sm font-semibold text-[var(--sd-text)]">
             <BellIcon size={15} />
-            <span>审批通知渠道（{channels.filter((c) => c.enabled).length} 项已启用）</span>
+            <span>
+              审批通知渠道（{channels.filter((c) => c.enabled).length} 项已启用）
+            </span>
           </h2>
           <p className="m-0 mt-0.5 text-xs text-[var(--sd-text-3)]">
             凭证与 Webhook Key 加密托管于本地保险箱，控制台仅展示脱敏掩码。
@@ -137,8 +150,12 @@ export function ChannelsView({
           type="button"
           className="sd-btn sd-btn-primary sd-btn-sm"
           onClick={() => {
-            setValidationError(null);
-            setShowForm((v) => !v);
+            if (showForm) {
+              closeFormAndClear();
+            } else {
+              setValidationError(null);
+              setShowForm(true);
+            }
           }}
         >
           <PlusIcon size={14} />
@@ -153,7 +170,7 @@ export function ChannelsView({
           className="sd-card flex flex-col gap-3"
         >
           <div className="text-sm font-semibold text-[var(--sd-text)]">
-            新增或更新通知渠道（强制 HTTPS 与 SSRF 安全校验）
+            新增或更新通知渠道（客户端预检 + 服务端 DNS-Pinned SSRF 终审）
           </div>
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
@@ -230,8 +247,9 @@ export function ChannelsView({
           </div>
 
           <p className="m-0 text-xs text-[var(--sd-text-3)]">
-            安全校验提示：系统拒绝明文 <code className="sd-mono">http://</code>、
-            <code className="sd-mono">localhost</code>、内网私网 IP 及带明文账号密码的 URL。
+            安全校验提示：客户端会预检拦截 <code className="sd-mono">http://</code>、
+            <code className="sd-mono">localhost</code> / 回环地址、内网私网 / IPv6
+            本地地址及带明文账号密码的 URL；最终以服务端 DNS-Pinned SSRF 校验为准。
           </p>
 
           {validationError && (
@@ -251,7 +269,7 @@ export function ChannelsView({
             <button
               type="button"
               className="sd-btn sd-btn-surface sd-btn-sm"
-              onClick={() => setShowForm(false)}
+              onClick={closeFormAndClear}
             >
               取消
             </button>
@@ -259,69 +277,90 @@ export function ChannelsView({
         </form>
       )}
 
-      {/* Channel List */}
-      <div className="sd-inset-list">
-        {channels.map((ch) => (
-          <div key={ch.id} className="sd-inset-row">
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-semibold text-[var(--sd-text)]">
-                  {ch.name}
-                </span>
-                <span className="sd-tag sd-tag-info">
-                  {transportLabel(ch.connectionType)}
-                </span>
-                <span
-                  className={`sd-tag ${ch.enabled ? "sd-tag-ok" : "sd-tag-neutral"}`}
-                >
-                  {ch.enabled ? "已启用" : "已停用"}
-                </span>
-              </div>
-
-              <div className="sd-mono mt-1 text-xs text-[var(--sd-text-2)]">
-                {ch.targetMasked}
-              </div>
-
-              <div className="mt-1 text-xs text-[var(--sd-text-3)]">
-                {ch.notes}
-              </div>
-
-              {ch.lastTestMessage && (
-                <div
-                  className={`mt-1.5 inline-flex items-center gap-1.5 text-xs ${
-                    ch.lastTestStatus === "error"
-                      ? "text-[var(--sd-danger-text)]"
-                      : "text-[var(--sd-ok-text)]"
-                  }`}
-                >
-                  {ch.lastTestStatus === "ok" && <CheckCircleIcon size={13} />}
-                  <span>{ch.lastTestMessage}</span>
+      {/* Channel List or Fail-Closed Load Error */}
+      {loadError ? (
+        <div
+          className="sd-alert-danger flex flex-wrap items-center justify-between gap-2 text-xs"
+          role="alert"
+        >
+          <span>通知渠道列表加载失败：{loadError}</span>
+          {onRetry && (
+            <button
+              type="button"
+              className="sd-btn sd-btn-surface sd-btn-sm"
+              onClick={onRetry}
+            >
+              <RefreshIcon size={14} />
+              <span>重试加载</span>
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="sd-inset-list">
+          {channels.map((ch) => (
+            <div key={ch.id} className="sd-inset-row">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="break-words text-sm font-semibold text-[var(--sd-text)]">
+                    <SafeText value={ch.name} />
+                  </span>
+                  <span className="sd-tag sd-tag-info">
+                    {transportLabel(ch.connectionType)}
+                  </span>
+                  <span
+                    className={`sd-tag ${ch.enabled ? "sd-tag-ok" : "sd-tag-neutral"}`}
+                  >
+                    {ch.enabled ? "已启用" : "已停用"}
+                  </span>
                 </div>
-              )}
-            </div>
 
-            <div className="flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                className="sd-btn sd-btn-tinted sd-btn-sm"
-                disabled={testingId === ch.id}
-                onClick={() => void handleTest(ch.id)}
-              >
-                <SendIcon size={13} />
-                <span>{testingId === ch.id ? "发送中…" : "测试推送"}</span>
-              </button>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={ch.enabled}
-                aria-label={`启用或停用 ${ch.name}`}
-                className="sd-switch"
-                onClick={() => void onToggleChannel(ch.id, !ch.enabled)}
-              />
+                <div className="sd-mono mt-1 break-all text-xs text-[var(--sd-text-2)]">
+                  <SafeText value={ch.targetMasked} />
+                </div>
+
+                <div className="mt-1 text-xs text-[var(--sd-text-3)]">
+                  <SafeText value={ch.notes} />
+                </div>
+
+                {ch.lastTestMessage && (
+                  <div
+                    className={`mt-1.5 inline-flex items-center gap-1.5 break-words text-xs ${
+                      ch.lastTestStatus === "error"
+                        ? "text-[var(--sd-danger-text)]"
+                        : "text-[var(--sd-ok-text)]"
+                    }`}
+                  >
+                    {ch.lastTestStatus === "ok" && <CheckCircleIcon size={13} />}
+                    <span>
+                      <SafeText value={ch.lastTestMessage} />
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  className="sd-btn sd-btn-tinted sd-btn-sm"
+                  disabled={testingId === ch.id}
+                  onClick={() => void handleTest(ch.id)}
+                >
+                  <SendIcon size={13} />
+                  <span>{testingId === ch.id ? "发送中…" : "测试推送"}</span>
+                </button>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={ch.enabled}
+                  aria-label={`启用或停用 ${ch.name}`}
+                  className="sd-switch"
+                  onClick={() => void onToggleChannel(ch.id, !ch.enabled)}
+                />
+              </div>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

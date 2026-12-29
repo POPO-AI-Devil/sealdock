@@ -22,6 +22,7 @@
     --sd-selected: #eaeaed;
     --sd-border: #dfdfe2;
     --sd-border-soft: #ededef;
+    --sd-control-border: #85858b;
     --sd-separator: rgba(24, 24, 27, 0.12);
 
     --sd-text: #111113;
@@ -56,10 +57,10 @@
 
     --sd-code-bg: #f6f6f8;
     --sd-code-border: #e4e4e7;
-    --sd-seg-track: rgba(24, 24, 27, 0.08);
+    --sd-seg-track: #ebebf0;
     --sd-seg-active: #ffffff;
     --sd-seg-shadow: 0 1px 3px rgba(9, 9, 11, 0.12), 0 0 0 0.5px rgba(9, 9, 11, 0.06);
-    --sd-switch-off: #a1a1aa;
+    --sd-switch-off: #85858b;
     --sd-switch-on: #18181b;
 
     --sd-phone-shell: #18181b;
@@ -92,6 +93,7 @@
     --sd-selected: #1b2a42;
     --sd-border: #2b3342;
     --sd-border-soft: #222836;
+    --sd-control-border: #7687a0;
     --sd-separator: rgba(255, 255, 255, 0.1);
 
     --sd-text: #f1f5f9;
@@ -126,10 +128,10 @@
 
     --sd-code-bg: #11151c;
     --sd-code-border: #262e3d;
-    --sd-seg-track: rgba(255, 255, 255, 0.08);
+    --sd-seg-track: #11151c;
     --sd-seg-active: #2c3445;
     --sd-seg-shadow: 0 1px 4px rgba(0, 0, 0, 0.4), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
-    --sd-switch-off: #475268;
+    --sd-switch-off: #6b778c;
     --sd-switch-on: #059669;
 
     --sd-phone-shell: #090b0f;
@@ -157,6 +159,11 @@
     color: var(--sd-text);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
+  }
+
+  ::placeholder {
+    color: var(--sd-text-3);
+    opacity: 1;
   }
 
   button:focus-visible,
@@ -301,7 +308,7 @@
     background: var(--sd-surface);
     color: var(--sd-text);
     font-weight: 600;
-    border-color: var(--sd-border);
+    border-color: var(--sd-control-border);
     box-shadow: var(--sd-seg-shadow);
   }
 
@@ -359,7 +366,51 @@
     box-shadow: var(--sd-seg-shadow);
   }
 
-  /* Opaque Content Cards & Modals (NEVER glass) */
+  /* Permanent Toast Live Region (fixed floating on mobile so never scrolled out) */
+  .sd-toast-region {
+    pointer-events: none;
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: calc(78px + env(safe-area-inset-bottom, 0px));
+    z-index: 40;
+    display: flex;
+    justify-content: center;
+  }
+
+  @media (min-width: 960px) {
+    .sd-toast-region {
+      position: static;
+      pointer-events: auto;
+      display: block;
+    }
+  }
+
+  .sd-toast-card {
+    pointer-events: auto;
+    width: 100%;
+    max-width: 640px;
+    background: var(--sd-surface);
+    border: 1px solid var(--sd-control-border);
+    border-radius: 14px;
+    padding: 10px 14px;
+    box-shadow: var(--sd-shadow-modal);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 0.75rem;
+    color: var(--sd-text);
+  }
+
+  @media (min-width: 960px) {
+    .sd-toast-card {
+      max-width: none;
+      box-shadow: var(--sd-shadow-card);
+    }
+  }
+
+  /* Opaque Content Cards & Native Dialogs (NEVER glass) */
   .sd-card {
     background: var(--sd-surface);
     border: 1px solid var(--sd-border);
@@ -395,24 +446,28 @@
     border-bottom: 0;
   }
 
-  .sd-modal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 50;
-    background: rgba(9, 9, 11, 0.48);
-    display: grid;
-    place-items: center;
-    padding: 16px;
+  .sd-dialog {
+    width: min(calc(100vw - 32px), 520px);
+    max-width: 520px;
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--sd-control-border);
+    border-radius: 18px;
+    background: var(--sd-surface);
+    color: var(--sd-text);
+    box-shadow: var(--sd-shadow-modal);
+    overflow: visible;
+  }
+
+  .sd-dialog::backdrop {
+    background: rgba(9, 9, 11, 0.52);
   }
 
   .sd-modal-surface {
     width: 100%;
-    max-width: 500px;
     background: var(--sd-surface);
-    border: 1px solid var(--sd-border);
     border-radius: 18px;
     padding: 20px;
-    box-shadow: var(--sd-shadow-modal);
     color: var(--sd-text);
   }
 
@@ -468,7 +523,7 @@
   .sd-btn-tinted {
     background: var(--sd-tinted-bg);
     color: var(--sd-tinted-fg);
-    border-color: var(--sd-border);
+    border-color: var(--sd-control-border);
   }
 
   .sd-btn-tinted:hover:not(:disabled) {
@@ -478,7 +533,7 @@
   .sd-btn-surface {
     background: var(--sd-surface);
     color: var(--sd-text);
-    border-color: var(--sd-border);
+    border-color: var(--sd-control-border);
   }
 
   .sd-btn-surface:hover:not(:disabled) {
@@ -499,6 +554,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    max-width: 100%;
     padding: 2px 9px;
     border-radius: 999px;
     font-size: 0.75rem;
@@ -558,20 +614,21 @@
     border: 1px solid var(--sd-ok-border);
   }
 
-  /* Segmented Control (WAI-ARIA radiogroup) */
+  /* Segmented Control (WAI-ARIA radiogroup, >= 3.0:1 control contrast) */
   .sd-seg {
     display: inline-flex;
     align-items: center;
     padding: 3px;
     border-radius: 10px;
     background: var(--sd-seg-track);
+    border: 1px solid var(--sd-control-border);
     gap: 2px;
     flex-wrap: wrap;
   }
 
   .sd-seg-btn {
     appearance: none;
-    border: 0;
+    border: 1px solid transparent;
     background: transparent;
     color: var(--sd-text-2);
     font-family: inherit;
@@ -585,7 +642,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: background 0.18s var(--sd-ease), color 0.18s var(--sd-ease), box-shadow 0.18s var(--sd-ease);
+    transition: background 0.18s var(--sd-ease), color 0.18s var(--sd-ease), box-shadow 0.18s var(--sd-ease), border-color 0.18s var(--sd-ease);
   }
 
   @media (min-width: 960px) {
@@ -603,6 +660,7 @@
     background: var(--sd-seg-active);
     color: var(--sd-text);
     font-weight: 650;
+    border-color: var(--sd-control-border);
     box-shadow: var(--sd-seg-shadow);
   }
 
@@ -623,14 +681,14 @@
     color: var(--sd-danger-text);
   }
 
-  /* Apple Switch */
+  /* Apple Switch (>= 3.0:1 off-state contrast) */
   .sd-switch {
     appearance: none;
     position: relative;
     width: 48px;
     height: 28px;
     border-radius: 999px;
-    border: 1px solid var(--sd-border);
+    border: 1px solid var(--sd-control-border);
     background: var(--sd-switch-off);
     cursor: pointer;
     flex-shrink: 0;
@@ -710,13 +768,13 @@
     font-weight: 700;
   }
 
-  /* Inputs */
+  /* Inputs (>= 3.0:1 control border contrast) */
   .sd-input,
   .sd-textarea,
   .sd-select {
     width: 100%;
     border-radius: 10px;
-    border: 1px solid var(--sd-border);
+    border: 1px solid var(--sd-control-border);
     background: var(--sd-code-bg);
     color: var(--sd-text);
     font-family: inherit;
@@ -792,7 +850,7 @@
 
   .sd-tg-kb-btn {
     appearance: none;
-    border: 1px solid var(--sd-border);
+    border: 1px solid var(--sd-control-border);
     background: var(--sd-tg-btn-bg);
     color: var(--sd-tg-btn-fg);
     font-family: inherit;
@@ -892,12 +950,14 @@
   @media (prefers-contrast: more) {
     :root,
     [data-sd-theme="mono-light"] {
-      --sd-border: #8e8e93;
+      --sd-border: #636369;
+      --sd-control-border: #52525b;
       --sd-text-2: #1c1c1e;
       --sd-text-3: #2c2c2e;
     }
     [data-sd-theme="graphite-dark"] {
-      --sd-border: #64748b;
+      --sd-border: #7687a0;
+      --sd-control-border: #94a3b8;
       --sd-text-2: #e2e8f0;
       --sd-text-3: #cbd5e1;
     }

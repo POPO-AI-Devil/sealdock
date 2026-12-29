@@ -1,12 +1,15 @@
-import { useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type {
   DiscoveredClientConfig,
   NewSecretInput,
   ScrubResult,
+  VaultHealthStatus,
   VaultSecret,
 } from "../lib/types.js";
+import { ConfirmDialog } from "./ConfirmDialog.js";
 import {
+  AlertTriangleIcon,
   CheckCircleIcon,
   PlusIcon,
   RefreshIcon,
@@ -14,10 +17,15 @@ import {
   TrashIcon,
   VaultIcon,
 } from "./Icons.js";
+import { SafeText } from "./SafeText.js";
 
 interface VaultViewProps {
   discoveredClients: DiscoveredClientConfig[];
   secrets: VaultSecret[];
+  vaultHealth: VaultHealthStatus;
+  clientsError?: string;
+  secretsError?: string;
+  onRetry?: () => void;
   onMigrateClient: (clientId: string) => Promise<void>;
   onRestoreClientBackup: (clientId: string) => Promise<void>;
   onAddSecret: (input: NewSecretInput) => Promise<void>;
@@ -31,7 +39,8 @@ const DEFAULT_SCRUB_PAYLOAD = JSON.stringify(
     status: "error",
     debug:
       "auth failed with token ghp_9xK2mP7qR4vL8nW3zB6cF1tY5hJ0dE8f3a and header Bearer sk-proj-88a9b7c6d5e4f3a2b1c0998877665544",
-    db_hint: "connect failed on postgres://prod_admin:SuperSecretPass2026@db.internal:5432/core",
+    db_hint:
+      "connect failed on postgres://prod_admin:SuperSecretPass2026@db.internal:5432/core",
   },
   null,
   2
@@ -42,6 +51,10 @@ const SERVER_SCOPE_CHOICES = ["github", "postgres", "stripe", "slack", "openai"]
 export function VaultView({
   discoveredClients,
   secrets,
+  vaultHealth,
+  clientsError,
+  secretsError,
+  onRetry,
   onMigrateClient,
   onRestoreClientBackup,
   onAddSecret,
@@ -55,14 +68,65 @@ export function VaultView({
   const [newScopes, setNewScopes] = useState<string[]>(["github"]);
   const [formError, setFormError] = useState<string | null>(null);
 
+  // Rotate secret native dialog state
   const [rotatingSecret, setRotatingSecret] = useState<VaultSecret | null>(null);
   const [rotateValue, setRotateValue] = useState("");
+  const [rotateError, setRotateError] = useState<string | null>(null);
+  const rotateDialogRef = useRef<HTMLDialogElement | null>(null);
+  const rotateTriggerRef = useRef<HTMLElement | null>(null);
+  const rotateTitleId = useId();
 
+  // Delete secret & Restore backup confirm dialogs
   const [deletingSecret, setDeletingSecret] = useState<VaultSecret | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const [restoringClient, setRestoringClient] =
+    useState<DiscoveredClientConfig | null>(null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
 
   const [scrubInput, setScrubInput] = useState(DEFAULT_SCRUB_PAYLOAD);
   const [scrubResult, setScrubResult] = useState<ScrubResult | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+
+  // Native <dialog> lifecycle for Rotate modal (focus trap, Esc, restore trigger focus)
+  useEffect(() => {
+    const dialog = rotateDialogRef.current;
+    if (!dialog) return;
+    if (rotatingSecret) {
+      rotateTriggerRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      if (!dialog.open) {
+        if (typeof dialog.showModal === "function") {
+          dialog.showModal();
+        } else {
+          dialog.setAttribute("open", "");
+        }
+      }
+    } else if (dialog.open) {
+      if (typeof dialog.close === "function") {
+        dialog.close();
+      } else {
+        dialog.removeAttribute("open");
+      }
+      rotateTriggerRef.current?.focus();
+    }
+  }, [rotatingSecret]);
+
+  const closeAddFormAndClear = () => {
+    setNewName("");
+    setNewValue("");
+    setNewScopes(["github"]);
+    setFormError(null);
+    setShowAddForm(false);
+  };
+
+  const closeRotateModalAndClear = () => {
+    setRotateValue("");
+    setRotateError(null);
+    setRotatingSecret(null);
+  };
 
   const unmigratedCount = discoveredClients.filter(
     (c) => c.status === "plaintext"
@@ -92,10 +156,7 @@ export function VaultView({
         value: newValue,
         scopedServerIds: newScopes,
       });
-      setNewName("");
-      setNewValue("");
-      setNewScopes(["github"]);
-      setShowAddForm(false);
+      closeAddFormAndClear();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "新增密钥失败。");
     } finally {
@@ -106,11 +167,14 @@ export function VaultView({
   const handleRotateSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!rotatingSecret || !rotateValue.trim()) return;
+    setRotateError(null);
     setBusyAction(true);
     try {
       await onRotateSecret(rotatingSecret.id, rotateValue);
-      setRotatingSecret(null);
-      setRotateValue("");
+      closeRotateModalAndClear();
+    } catch (err) {
+      // Keep modal open and show clear inline error
+      setRotateError(err instanceof Error ? err.message : "密钥轮换失败。");
     } finally {
       setBusyAction(false);
     }
@@ -118,10 +182,27 @@ export function VaultView({
 
   const handleConfirmDelete = async () => {
     if (!deletingSecret) return;
+    setDeleteError(null);
     setBusyAction(true);
     try {
       await onDeleteSecret(deletingSecret.id);
       setDeletingSecret(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "删除密钥失败。");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!restoringClient) return;
+    setRestoreError(null);
+    setBusyAction(true);
+    try {
+      await onRestoreClientBackup(restoringClient.id);
+      setRestoringClient(null);
+    } catch (err) {
+      setRestoreError(err instanceof Error ? err.message : "还原备份失败。");
     } finally {
       setBusyAction(false);
     }
@@ -145,6 +226,8 @@ export function VaultView({
     try {
       const res = await onRunScrubDrill(scrubInput);
       setScrubResult(res);
+    } catch {
+      /* handled by runAction toast */
     } finally {
       setBusyAction(false);
     }
@@ -152,18 +235,29 @@ export function VaultView({
 
   return (
     <div className="flex flex-col gap-5">
-      {/* Physical Isolation Health Banner */}
-      <div className="sd-card !py-3 !px-4 flex flex-wrap items-center justify-between gap-2">
+      {/* Physical Isolation Health Banner (Backend-driven, never hardcoded green in live mode) */}
+      <div className="sd-card !px-4 !py-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="sd-tag sd-tag-ok">
-            <CheckCircleIcon size={13} />
-            <span>密钥物理隔离通过</span>
-          </span>
+          {vaultHealth.isolationState === "verified" ? (
+            <span className="sd-tag sd-tag-ok">
+              <CheckCircleIcon size={13} />
+              <span>密钥物理隔离通过</span>
+            </span>
+          ) : vaultHealth.isolationState === "failed" ? (
+            <span className="sd-tag sd-tag-danger">
+              <AlertTriangleIcon size={13} />
+              <span>密钥物理隔离校验失败</span>
+            </span>
+          ) : (
+            <span className="sd-tag sd-tag-neutral">
+              <span>密钥物理隔离：待后端校验</span>
+            </span>
+          )}
           <span className="text-xs font-semibold text-[var(--sd-text)]">
             AES-256-GCM + AAD 信封加密 · HKDF 子密钥派生 · 永不回显明文
           </span>
         </div>
-        <span className="sd-mono text-xs text-[var(--sd-text-3)]">
+        <span className="sd-mono break-all text-xs text-[var(--sd-text-3)]">
           ~/.sealdock/keys/master.key (0600) ≠ ~/.sealdock/data/sealdock.db
         </span>
       </div>
@@ -176,10 +270,10 @@ export function VaultView({
               本机明文 MCP 配置扫描与一键迁移
             </h2>
             <p className="m-0 mt-0.5 text-xs text-[var(--sd-text-3)]">
-              迁移前以 0600 权限自动备份原配置文件，支持随时一键还原；客户端配置彻底零明文残留。
+              迁移前以 0600 权限自动备份原配置文件，支持二次确认后还原；客户端配置彻底零明文残留。
             </p>
           </div>
-          {unmigratedCount > 0 && (
+          {!clientsError && unmigratedCount > 0 && (
             <button
               type="button"
               className="sd-btn sd-btn-primary sd-btn-sm"
@@ -191,73 +285,98 @@ export function VaultView({
           )}
         </div>
 
-        <div className="sd-inset-list">
-          {discoveredClients.map((client) => {
-            const isMigrated = client.status === "migrated";
-            return (
-              <div key={client.id} className="sd-inset-row">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-[var(--sd-text)]">
-                      {client.clientName}
-                    </span>
-                    <span className="sd-mono text-xs text-[var(--sd-text-3)]">
-                      {client.configPath}
-                    </span>
-                    <span
-                      className={`sd-tag ${isMigrated ? "sd-tag-ok" : "sd-tag-warn"}`}
-                    >
-                      {isMigrated
-                        ? "已加密接管 · 零明文"
-                        : `发现 ${client.detectedKeys.length} 处明文密钥`}
-                    </span>
-                  </div>
-
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {client.detectedKeys.map((k) => (
-                      <span
-                        key={`${client.id}-${k.fieldName}`}
-                        className="sd-mono rounded-md border border-[var(--sd-border)] bg-[var(--sd-code-bg)] px-2 py-0.5 text-xs text-[var(--sd-text-2)]"
-                      >
-                        {k.fieldName}: {k.previewMasked}
+        {clientsError ? (
+          <div
+            className="sd-alert-danger flex flex-wrap items-center justify-between gap-2 text-xs"
+            role="alert"
+          >
+            <span>本机配置扫描接口加载失败：{clientsError}</span>
+            {onRetry && (
+              <button
+                type="button"
+                className="sd-btn sd-btn-surface sd-btn-sm"
+                onClick={onRetry}
+              >
+                重试
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="sd-inset-list">
+            {discoveredClients.map((client) => {
+              const isMigrated = client.status === "migrated";
+              return (
+                <div key={client.id} className="sd-inset-row">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-[var(--sd-text)]">
+                        <SafeText value={client.clientName} />
                       </span>
-                    ))}
+                      <span className="sd-mono break-all text-xs text-[var(--sd-text-3)]">
+                        <SafeText value={client.configPath} />
+                      </span>
+                      <span
+                        className={`sd-tag ${isMigrated ? "sd-tag-ok" : "sd-tag-warn"}`}
+                      >
+                        {isMigrated
+                          ? "已加密接管 · 零明文"
+                          : `发现 ${client.detectedKeys.length} 处明文密钥`}
+                      </span>
+                    </div>
+
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {client.detectedKeys.map((k) => (
+                        <span
+                          key={`${client.id}-${k.fieldName}`}
+                          className="sd-mono break-all rounded-md border border-[var(--sd-border)] bg-[var(--sd-code-bg)] px-2 py-0.5 text-xs text-[var(--sd-text-2)]"
+                        >
+                          <SafeText
+                            value={`${k.fieldName}: ${k.previewMasked}`}
+                          />
+                        </span>
+                      ))}
+                    </div>
+
+                    {isMigrated && client.backupPath && (
+                      <div className="mt-1.5 break-all text-xs text-[var(--sd-text-3)]">
+                        已改写为代理入口 · 原文件备份：
+                        <span className="sd-mono">
+                          <SafeText value={client.backupPath} />
+                        </span>
+                      </div>
+                    )}
                   </div>
 
-                  {isMigrated && client.backupPath && (
-                    <div className="mt-1.5 text-xs text-[var(--sd-text-3)]">
-                      已改写为代理入口 · 原文件备份：
-                      <span className="sd-mono">{client.backupPath}</span>
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isMigrated ? (
+                      <button
+                        type="button"
+                        className="sd-btn sd-btn-tinted sd-btn-sm"
+                        disabled={busyAction}
+                        onClick={() => {
+                          setRestoreError(null);
+                          setRestoringClient(client);
+                        }}
+                      >
+                        <RotateCcwIcon size={14} />
+                        <span>还原备份</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="sd-btn sd-btn-primary sd-btn-sm"
+                        disabled={busyAction}
+                        onClick={() => void onMigrateClient(client.id)}
+                      >
+                        备份并加密迁入
+                      </button>
+                    )}
+                  </div>
                 </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {isMigrated ? (
-                    <button
-                      type="button"
-                      className="sd-btn sd-btn-tinted sd-btn-sm"
-                      disabled={busyAction}
-                      onClick={() => void onRestoreClientBackup(client.id)}
-                    >
-                      <RotateCcwIcon size={14} />
-                      <span>还原备份</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="sd-btn sd-btn-primary sd-btn-sm"
-                      disabled={busyAction}
-                      onClick={() => void onMigrateClient(client.id)}
-                    >
-                      备份并加密迁入
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* Section 2: Managed Vault Secrets (Zero Plaintext Echo) */}
@@ -276,8 +395,12 @@ export function VaultView({
             type="button"
             className="sd-btn sd-btn-tinted sd-btn-sm"
             onClick={() => {
-              setFormError(null);
-              setShowAddForm((v) => !v);
+              if (showAddForm) {
+                closeAddFormAndClear();
+              } else {
+                setFormError(null);
+                setShowAddForm(true);
+              }
             }}
           >
             <PlusIcon size={14} />
@@ -292,7 +415,7 @@ export function VaultView({
             className="sd-card mb-3 flex flex-col gap-3"
           >
             <div className="text-sm font-semibold text-[var(--sd-text)]">
-              新增加密凭证（写入后立即销毁明文缓存）
+              新增加密凭证（写入或取消后立即清空明文缓存）
             </div>
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               <div>
@@ -373,7 +496,7 @@ export function VaultView({
               <button
                 type="button"
                 className="sd-btn sd-btn-surface sd-btn-sm"
-                onClick={() => setShowAddForm(false)}
+                onClick={closeAddFormAndClear}
               >
                 取消
               </button>
@@ -381,68 +504,94 @@ export function VaultView({
           </form>
         )}
 
-        <div className="sd-inset-list">
-          {secrets.length === 0 ? (
-            <div className="p-6 text-center text-xs text-[var(--sd-text-3)]">
-              当前保险箱为空，点击右上角「新增密封密钥」或迁移本机明文配置。
-            </div>
-          ) : (
-            secrets.map((sec) => (
-              <div key={sec.id} className="sd-inset-row">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="sd-mono text-sm font-semibold text-[var(--sd-text)]">
-                      {sec.name}
-                    </span>
-                    {sec.scopedServerIds.map((srv) => (
-                      <span key={srv} className="sd-tag sd-tag-info">
-                        仅限 {srv}
-                      </span>
-                    ))}
-                  </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--sd-text-3)]">
-                    <span className="sd-mono font-medium text-[var(--sd-text)]">
-                      {sec.previewMasked}
-                    </span>
-                    <span>·</span>
-                    <span className="sd-mono">{sec.keyFingerprint}</span>
-                    {sec.sourceHint && (
-                      <>
-                        <span>·</span>
-                        <span>{sec.sourceHint}</span>
-                      </>
-                    )}
-                    <span>·</span>
-                    <span>{sec.lastUsedLabel}</span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    className="sd-btn sd-btn-tinted sd-btn-sm"
-                    onClick={() => {
-                      setRotatingSecret(sec);
-                      setRotateValue("");
-                    }}
-                  >
-                    <RefreshIcon size={13} />
-                    <span>轮换</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="sd-btn sd-btn-surface sd-btn-sm"
-                    aria-label={`删除密钥 ${sec.name}`}
-                    onClick={() => setDeletingSecret(sec)}
-                  >
-                    <TrashIcon size={13} />
-                    <span>删除</span>
-                  </button>
-                </div>
+        {secretsError ? (
+          <div
+            className="sd-alert-danger flex flex-wrap items-center justify-between gap-2 text-xs"
+            role="alert"
+          >
+            <span>加密凭证列表加载失败：{secretsError}</span>
+            {onRetry && (
+              <button
+                type="button"
+                className="sd-btn sd-btn-surface sd-btn-sm"
+                onClick={onRetry}
+              >
+                重试
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="sd-inset-list">
+            {secrets.length === 0 ? (
+              <div className="p-6 text-center text-xs text-[var(--sd-text-3)]">
+                当前保险箱为空，点击右上角「新增密封密钥」或迁移本机明文配置。
               </div>
-            ))
-          )}
-        </div>
+            ) : (
+              secrets.map((sec) => (
+                <div key={sec.id} className="sd-inset-row">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="sd-mono break-all text-sm font-semibold text-[var(--sd-text)]">
+                        <SafeText value={sec.name} />
+                      </span>
+                      {sec.scopedServerIds.map((srv) => (
+                        <span key={srv} className="sd-tag sd-tag-info">
+                          仅限 <SafeText value={srv} />
+                        </span>
+                      ))}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--sd-text-3)]">
+                      <span className="sd-mono break-all font-medium text-[var(--sd-text)]">
+                        <SafeText value={sec.previewMasked} />
+                      </span>
+                      <span>·</span>
+                      <span className="sd-mono">
+                        <SafeText value={sec.keyFingerprint} />
+                      </span>
+                      {sec.sourceHint && (
+                        <>
+                          <span>·</span>
+                          <span>
+                            <SafeText value={sec.sourceHint} />
+                          </span>
+                        </>
+                      )}
+                      <span>·</span>
+                      <span>{sec.lastUsedLabel}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      className="sd-btn sd-btn-tinted sd-btn-sm"
+                      onClick={() => {
+                        setRotateError(null);
+                        setRotateValue("");
+                        setRotatingSecret(sec);
+                      }}
+                    >
+                      <RefreshIcon size={13} />
+                      <span>轮换</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="sd-btn sd-btn-surface sd-btn-sm"
+                      aria-label={`删除密钥 ${sec.name}`}
+                      onClick={() => {
+                        setDeleteError(null);
+                        setDeletingSecret(sec);
+                      }}
+                    >
+                      <TrashIcon size={13} />
+                      <span>删除</span>
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
       </section>
 
       {/* Section 3: Interactive Secret Scrubber Drill Bench */}
@@ -528,20 +677,23 @@ export function VaultView({
         </div>
       </section>
 
-      {/* Opaque Solid Modal: Rotate Secret */}
-      {rotatingSecret && (
-        <div
-          className="sd-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="rotate-modal-title"
-        >
+      {/* Native <dialog>: Rotate Secret */}
+      <dialog
+        ref={rotateDialogRef}
+        className="sd-dialog"
+        aria-labelledby={rotateTitleId}
+        onCancel={(e) => {
+          e.preventDefault();
+          if (!busyAction) closeRotateModalAndClear();
+        }}
+      >
+        {rotatingSecret && (
           <form
             className="sd-modal-surface flex flex-col gap-3"
             onSubmit={(e) => void handleRotateSubmit(e)}
           >
             <h3
-              id="rotate-modal-title"
+              id={rotateTitleId}
               className="m-0 text-base font-semibold text-[var(--sd-text)]"
             >
               轮换密封密钥：{rotatingSecret.name}
@@ -567,11 +719,19 @@ export function VaultView({
                 required
               />
             </div>
+
+            {rotateError && (
+              <div className="sd-alert-danger text-xs" role="alert">
+                {rotateError}
+              </div>
+            )}
+
             <div className="mt-1 flex justify-end gap-2">
               <button
                 type="button"
                 className="sd-btn sd-btn-surface"
-                onClick={() => setRotatingSecret(null)}
+                disabled={busyAction}
+                onClick={closeRotateModalAndClear}
               >
                 取消
               </button>
@@ -580,52 +740,44 @@ export function VaultView({
                 className="sd-btn sd-btn-primary"
                 disabled={busyAction || !rotateValue.trim()}
               >
-                确认轮换
+                {busyAction ? "轮换中…" : "确认轮换"}
               </button>
             </div>
           </form>
-        </div>
-      )}
+        )}
+      </dialog>
 
-      {/* Opaque Solid Modal: Confirm Delete Secret */}
-      {deletingSecret && (
-        <div
-          className="sd-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="delete-modal-title"
-        >
-          <div className="sd-modal-surface flex flex-col gap-3">
-            <h3
-              id="delete-modal-title"
-              className="m-0 text-base font-semibold text-[var(--sd-text)]"
-            >
-              删除托管密钥：{deletingSecret.name}
-            </h3>
-            <p className="m-0 text-xs leading-relaxed text-[var(--sd-text-2)]">
-              删除后，绑定作用域（{deletingSecret.scopedServerIds.join(", ")}）的 MCP
-              Server 将无法继续自动注入该凭证。此操作不可撤销。
-            </p>
-            <div className="mt-1 flex justify-end gap-2">
-              <button
-                type="button"
-                className="sd-btn sd-btn-surface"
-                onClick={() => setDeletingSecret(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="sd-btn sd-btn-danger"
-                disabled={busyAction}
-                onClick={() => void handleConfirmDelete()}
-              >
-                确认删除
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Native <dialog>: Confirm Delete Secret */}
+      <ConfirmDialog
+        open={Boolean(deletingSecret)}
+        title={`删除托管密钥：${deletingSecret?.name ?? ""}`}
+        description={`删除后，绑定作用域（${deletingSecret?.scopedServerIds.join(", ") ?? ""}）的 MCP Server 将无法继续自动注入该凭证。此操作不可撤销。`}
+        confirmLabel="确认删除"
+        confirmTone="danger"
+        busy={busyAction}
+        errorMessage={deleteError}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => {
+          setDeleteError(null);
+          setDeletingSecret(null);
+        }}
+      />
+
+      {/* Native <dialog>: Confirm Restore Plaintext Backup (M5 security downgrade guard) */}
+      <ConfirmDialog
+        open={Boolean(restoringClient)}
+        title={`还原明文配置备份：${restoringClient?.clientName ?? ""}`}
+        description={`此操作会将 ${restoringClient?.configPath ?? ""} 从备份还原为未加密的原始明文配置，本地磁盘将重新暴露明文密钥且绕过 Sealdock 代理防护。确定继续吗？`}
+        confirmLabel="确认还原明文备份"
+        confirmTone="danger"
+        busy={busyAction}
+        errorMessage={restoreError}
+        onConfirm={handleConfirmRestore}
+        onCancel={() => {
+          setRestoreError(null);
+          setRestoringClient(null);
+        }}
+      />
     </div>
   );
 }

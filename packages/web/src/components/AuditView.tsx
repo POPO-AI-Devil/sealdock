@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { escapeCsvCell, sanitizeDisplayText } from "../lib/sanitize.js";
 import type {
   AuditChainStatus,
   AuditDecision,
@@ -10,14 +11,18 @@ import {
   CheckCircleIcon,
   ChevronDownIcon,
   DownloadIcon,
+  RefreshIcon,
   SearchIcon,
 } from "./Icons.js";
+import { SafeText } from "./SafeText.js";
 import { SegmentedControl } from "./SegmentedControl.js";
 
 interface AuditViewProps {
   mode: RuntimeMode;
   audits: AuditRecord[];
   chainStatus: AuditChainStatus;
+  loadError?: string;
+  onRetry?: () => void;
   exportUrlBuilder: (format: "json" | "csv") => string | null;
   onNotify: (msg: string) => void;
 }
@@ -58,18 +63,12 @@ function formatLatency(ms: number): string {
   return `${ms} ms`;
 }
 
-function escapeCsvCell(val: string | number): string {
-  const s = String(val);
-  if (/[",\n\r]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
-}
-
 export function AuditView({
   mode,
   audits,
   chainStatus,
+  loadError,
+  onRetry,
   exportUrlBuilder,
   onNotify,
 }: AuditViewProps) {
@@ -209,7 +208,9 @@ export function AuditView({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    onNotify(`已导出 ${filtered.length} 条脱敏审计记录（${format.toUpperCase()}）。`);
+    onNotify(
+      `已导出 ${filtered.length} 条脱敏审计记录（${format.toUpperCase()}，已开启公式注入防护）。`
+    );
   };
 
   return (
@@ -217,34 +218,40 @@ export function AuditView({
       {/* Hash-Chain Integrity & Stats Row */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1.4fr_1fr_1fr_1fr]">
         <div
-          className={`sd-card !p-3.5 flex flex-col justify-between gap-1.5 ${
-            chainStatus.verified
-              ? "border-[var(--sd-ok-border)]"
-              : "border-[var(--sd-danger-border)]"
-          }`}
+          className="sd-card !p-3.5 flex flex-col justify-between gap-1.5"
+          style={{
+            borderColor:
+              chainStatus.state === "verified"
+                ? "var(--sd-ok-border)"
+                : chainStatus.state === "broken"
+                  ? "var(--sd-danger-border)"
+                  : "var(--sd-border)",
+          }}
         >
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-medium text-[var(--sd-text-3)]">
               SQLite WAL 链式哈希完整性
             </span>
-            <span
-              className={`sd-tag ${chainStatus.verified ? "sd-tag-ok" : "sd-tag-danger"}`}
-            >
-              {chainStatus.verified ? (
-                <>
-                  <CheckCircleIcon size={13} />
-                  <span>Verified · 完整无篡改</span>
-                </>
-              ) : (
-                <>
-                  <AlertTriangleIcon size={13} />
-                  <span>Broken · 链条异常</span>
-                </>
-              )}
-            </span>
+            {chainStatus.state === "verified" ? (
+              <span className="sd-tag sd-tag-ok">
+                <CheckCircleIcon size={13} />
+                <span>Verified · 完整无篡改</span>
+              </span>
+            ) : chainStatus.state === "broken" ? (
+              <span className="sd-tag sd-tag-danger">
+                <AlertTriangleIcon size={13} />
+                <span>Broken · 链条异常</span>
+              </span>
+            ) : (
+              <span className="sd-tag sd-tag-neutral">
+                <span>未校验 · 待后端验签</span>
+              </span>
+            )}
           </div>
           <div className="sd-mono sd-tabular truncate text-xs text-[var(--sd-text-2)]">
-            HEAD: {chainStatus.headHash.slice(0, 24)}… ({chainStatus.totalRecords} 条)
+            HEAD: {chainStatus.headHash.slice(0, 24)}
+            {chainStatus.headHash.length > 24 ? "…" : ""} (
+            {chainStatus.totalRecords} 条)
           </div>
         </div>
 
@@ -270,6 +277,26 @@ export function AuditView({
         </div>
       </div>
 
+      {/* Fail-Closed Section Error */}
+      {loadError && (
+        <div
+          className="sd-alert-danger flex flex-wrap items-center justify-between gap-2 text-xs"
+          role="alert"
+        >
+          <span>审计日志加载失败：{loadError}</span>
+          {onRetry && (
+            <button
+              type="button"
+              className="sd-btn sd-btn-surface sd-btn-sm"
+              onClick={onRetry}
+            >
+              <RefreshIcon size={14} />
+              <span>重试加载</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Highlighted Secret Leak Guard Event */}
       {leakHeroRecord && (
         <article
@@ -281,11 +308,16 @@ export function AuditView({
               <span className="sd-tag sd-tag-danger">
                 防泄露命中 · 已实时打码
               </span>
-              <span className="sd-tag sd-tag-neutral">
-                {leakHeroRecord.agentId}
+              <span
+                className="sd-tag sd-tag-neutral max-w-[180px] truncate"
+                title={sanitizeDisplayText(leakHeroRecord.agentId, { preserveNewlines: false }).text}
+              >
+                <SafeText value={leakHeroRecord.agentId} />
               </span>
-              <span className="sd-mono text-sm font-semibold text-[var(--sd-text)]">
-                {leakHeroRecord.serverSlug}.{leakHeroRecord.toolName}
+              <span className="sd-mono break-all text-sm font-semibold text-[var(--sd-text)]">
+                <SafeText
+                  value={`${leakHeroRecord.serverSlug}.${leakHeroRecord.toolName}`}
+                />
               </span>
             </div>
             <span className="sd-mono sd-tabular text-xs text-[var(--sd-text-3)]">
@@ -295,16 +327,19 @@ export function AuditView({
             </span>
           </div>
 
-          <p className="m-0 text-xs leading-relaxed text-[var(--sd-text-2)]">
-            {leakHeroRecord.detail}
+          <p className="m-0 break-words text-xs leading-relaxed text-[var(--sd-text-2)]">
+            <SafeText value={leakHeroRecord.detail} preserveNewlines />
           </p>
 
           {leakHeroRecord.redactedSnippet && (
             <div className="sd-code-box">
               <div className="sd-code-header">
-                <span>{leakHeroRecord.redactedSnippet.beforeHint}</span>
+                <span>
+                  <SafeText value={leakHeroRecord.redactedSnippet.beforeHint} />
+                </span>
                 <span className="sd-mono">
-                  规则：{leakHeroRecord.redactedSnippet.ruleName}
+                  规则：
+                  <SafeText value={leakHeroRecord.redactedSnippet.ruleName} />
                 </span>
               </div>
               <pre className="sd-code-pre">
@@ -312,10 +347,12 @@ export function AuditView({
                   {leakHeroRecord.redactedSnippet.safeSegments.map((seg, i) =>
                     seg.redactedLabel ? (
                       <span key={i} className="sd-redact-mark">
-                        {seg.text}
+                        <SafeText value={seg.text} />
                       </span>
                     ) : (
-                      <span key={i}>{seg.text}</span>
+                      <span key={i}>
+                        <SafeText value={seg.text} preserveNewlines />
+                      </span>
                     )
                   )}
                 </code>
@@ -403,12 +440,24 @@ export function AuditView({
         <div className="sd-inset-list">
           {filtered.length === 0 ? (
             <div className="p-8 text-center text-xs text-[var(--sd-text-3)]">
-              当前筛选条件下暂无匹配的审计记录。
+              {loadError
+                ? "审计数据加载失败，请点击上方重试。"
+                : "当前筛选条件下暂无匹配的审计记录。"}
             </div>
           ) : (
             filtered.map((rec) => {
               const badge = decisionBadge(rec.decision);
               const open = Boolean(expandedIds[rec.id]);
+              const safeAgent = sanitizeDisplayText(rec.agentId, {
+                preserveNewlines: false,
+                maxLength: 128,
+              });
+              const safeDetail = sanitizeDisplayText(rec.detail, {
+                preserveNewlines: true,
+                maxLength: 2048,
+              });
+              const totalEscaped =
+                safeAgent.escapedCount + safeDetail.escapedCount;
               return (
                 <div
                   key={rec.id}
@@ -420,31 +469,42 @@ export function AuditView({
                     onClick={() => toggleRow(rec.id)}
                     className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 border-0 bg-transparent px-4 py-3 text-left transition-colors hover:bg-[var(--sd-hover)]"
                   >
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <span className="sd-mono sd-tabular text-xs text-[var(--sd-text-3)]">
                         #{rec.seq}
                       </span>
                       <span className="sd-mono sd-tabular text-xs font-medium text-[var(--sd-text-2)]">
                         {formatTs(rec.timestamp)}
                       </span>
-                      <span className="sd-tag sd-tag-neutral">
-                        {rec.agentId}
+                      <span
+                        className="sd-tag sd-tag-neutral max-w-[140px] truncate"
+                        title={safeAgent.text}
+                      >
+                        {safeAgent.text}
                       </span>
-                      <span className="sd-mono text-xs font-semibold text-[var(--sd-text)]">
-                        {rec.serverSlug}.{rec.toolName}
+                      <span className="sd-mono break-all text-xs font-semibold text-[var(--sd-text)]">
+                        <SafeText value={`${rec.serverSlug}.${rec.toolName}`} />
                       </span>
                       <span className={`sd-tag ${badge.cls}`}>
                         {badge.label}
                       </span>
                       {rec.leakGuardCount > 0 && (
                         <span className="sd-tag sd-tag-danger">
-                          [REDACTED:{rec.leakLabels[0] ?? "SECRET"}]
+                          [REDACTED:
+                          <SafeText value={rec.leakLabels[0] ?? "SECRET"} />]
+                        </span>
+                      )}
+                      {totalEscaped > 0 && (
+                        <span className="sd-tag sd-tag-warn">
+                          已转义 {totalEscaped} 处
                         </span>
                       )}
                     </div>
 
                     <div className="flex items-center gap-2 text-xs text-[var(--sd-text-3)]">
-                      <span>{rec.channel}</span>
+                      <span>
+                        <SafeText value={rec.channel} />
+                      </span>
                       <span>·</span>
                       <span className="sd-tabular">
                         {formatLatency(rec.latencyMs)}
@@ -461,10 +521,10 @@ export function AuditView({
 
                   {open && (
                     <div className="border-t border-dashed border-[var(--sd-border)] bg-[var(--sd-grouped)] px-4 py-3 text-xs text-[var(--sd-text-2)]">
-                      <p className="m-0 leading-relaxed text-[var(--sd-text)]">
-                        {rec.detail}
+                      <p className="m-0 break-words leading-relaxed text-[var(--sd-text)]">
+                        {safeDetail.text}
                       </p>
-                      <div className="sd-mono sd-tabular mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[var(--sd-text-3)]">
+                      <div className="sd-mono sd-tabular mt-2 flex flex-wrap gap-x-4 gap-y-1 break-all text-[11px] text-[var(--sd-text-3)]">
                         <span>record_id: {rec.id}</span>
                         <span>args_sha256: {rec.argsSha256}</span>
                         <span>prev_hash: {rec.prevHash.slice(0, 14)}…</span>

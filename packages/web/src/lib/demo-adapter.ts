@@ -362,7 +362,6 @@ function buildInitialState(): ConsoleSnapshot {
     ],
   };
 
-  // Build hash-chained audit records oldest -> newest, then reverse for display
   const rawAudits: Array<Omit<AuditRecord, "seq" | "prevHash" | "recordHash">> = [
     {
       id: "AUD-901",
@@ -539,7 +538,7 @@ function buildInitialState(): ConsoleSnapshot {
     },
   ];
 
-  const snapshot: ConsoleSnapshot = {
+  return {
     mode: "demo",
     daemonHost: "127.0.0.1:4790",
     killSwitchActive: false,
@@ -557,18 +556,22 @@ function buildInitialState(): ConsoleSnapshot {
     approvals,
     discoveredClients,
     secrets,
+    vaultHealth: {
+      isolationState: "verified",
+      detail: "DEMO 沙盒已模拟 AES-256-GCM + AAD 物理隔离校验通过",
+    },
     policyRules,
     policySettings,
     audits,
     auditChain: {
+      state: "verified",
       verified: true,
       totalRecords: audits.length,
       headHash: prevHash,
     },
     channels,
+    sectionErrors: {},
   };
-
-  return snapshot;
 }
 
 export class DemoAdapter {
@@ -579,9 +582,42 @@ export class DemoAdapter {
     this.state = buildInitialState();
   }
 
-  public getSnapshot(): ConsoleSnapshot {
+  public getSnapshot(nowMs = Date.now()): ConsoleSnapshot {
+    this.expireStaleApprovals(nowMs);
     this.recomputeSummary();
     return structuredClone(this.state);
+  }
+
+  /**
+   * Automatically transitions timed-out pending approvals to `expired` (Fail-Closed)
+   * and appends an immutable `expired` record to the audit hash chain.
+   */
+  public expireStaleApprovals(nowMs = Date.now()): number {
+    let expiredCount = 0;
+    for (const item of this.state.approvals) {
+      if (item.status === "pending" && item.expiresAt <= nowMs) {
+        item.status = "expired";
+        item.decidedBy = "system";
+        item.decidedChannel = "Timeout (Fail-Closed)";
+        item.decidedAt = nowMs;
+        expiredCount += 1;
+
+        this.appendAudit({
+          timestamp: nowMs,
+          agentId: item.agentId,
+          serverSlug: item.serverSlug,
+          toolName: item.toolName,
+          decision: "expired",
+          channel: "Fail-Closed 超时守卫",
+          latencyMs: Math.max(0, nowMs - item.createdAt),
+          argsSha256: item.argsSha256.slice(0, 20),
+          leakGuardCount: 0,
+          leakLabels: [],
+          detail: `[${item.id}] 审批超时（${item.ttlSeconds}s），已按 Fail-Closed 策略自动拒绝并关闭工具调用。`,
+        });
+      }
+    }
+    return expiredCount;
   }
 
   private recomputeSummary(): void {
@@ -596,9 +632,8 @@ export class DemoAdapter {
       0
     );
     const enabledChannels = this.state.channels.filter((c) => c.enabled).length;
-
-    const headHash =
-      this.state.audits[0]?.recordHash ?? "0".repeat(64);
+    const headHash = this.state.audits[0]?.recordHash ?? "0".repeat(64);
+    const verified = this.verifyAuditChain();
 
     this.state.summary = {
       mode: "demo",
@@ -613,7 +648,8 @@ export class DemoAdapter {
     };
 
     this.state.auditChain = {
-      verified: this.verifyAuditChain(),
+      state: verified ? "verified" : "broken",
+      verified,
       totalRecords: this.state.audits.length,
       headHash,
     };
@@ -680,11 +716,24 @@ export class DemoAdapter {
   public decideApproval(
     id: string,
     decision: ApprovalDecision,
-    channelLabel = "Web 控制台"
+    channelLabel = "Web 控制台",
+    nowMs = Date.now()
   ): { snapshot: ConsoleSnapshot; message: string } {
+    this.expireStaleApprovals(nowMs);
     const item = this.state.approvals.find((a) => a.id === id);
-    if (!item || item.status !== "pending") {
-      return { snapshot: this.getSnapshot(), message: "该审批单已处理或不存在。" };
+    if (!item) {
+      throw new Error("未找到目标审批单。");
+    }
+    if (item.status === "expired") {
+      throw new Error(
+        `[${item.id}] 审批单已超时失效（Fail-Closed），无法再批准或操作。`
+      );
+    }
+    if (item.status !== "pending") {
+      return {
+        snapshot: this.getSnapshot(nowMs),
+        message: "该审批单已处理完成。",
+      };
     }
 
     if (this.state.killSwitchActive && decision !== "deny") {
@@ -693,13 +742,17 @@ export class DemoAdapter {
       );
     }
 
-    if (item.hasAnomalies && decision === "approve_15m") {
+    const locked15m =
+      item.hasAnomalies ||
+      item.keyCollisions.length > 0 ||
+      item.escapedControlCount > 0 ||
+      item.truncated;
+    if (locked15m && decision === "approve_15m") {
       throw new Error(
-        "安全策略禁止对包含参数异常或键名碰撞的调用授予 15 分钟批量放行。"
+        "安全策略禁止对包含参数异常、键名碰撞、转义控制符或被截断的调用授予 15 分钟批量放行。"
       );
     }
 
-    const now = Date.now();
     const mapping: Record<
       ApprovalDecision,
       {
@@ -729,16 +782,16 @@ export class DemoAdapter {
     item.status = meta.status;
     item.decidedBy = "local-owner";
     item.decidedChannel = channelLabel;
-    item.decidedAt = now;
+    item.decidedAt = nowMs;
 
     this.appendAudit({
-      timestamp: now,
+      timestamp: nowMs,
       agentId: item.agentId,
       serverSlug: item.serverSlug,
       toolName: item.toolName,
       decision: meta.auditDecision,
       channel: channelLabel,
-      latencyMs: Math.max(500, now - item.createdAt),
+      latencyMs: Math.max(500, nowMs - item.createdAt),
       argsSha256: item.argsSha256.slice(0, 20),
       leakGuardCount: 0,
       leakLabels: [],
@@ -746,7 +799,7 @@ export class DemoAdapter {
     });
 
     return {
-      snapshot: this.getSnapshot(),
+      snapshot: this.getSnapshot(nowMs),
       message: `[${item.id}] ${item.serverSlug}.${item.toolName} — ${meta.label}（${channelLabel}）。`,
     };
   }
@@ -845,7 +898,7 @@ export class DemoAdapter {
 
     this.state.approvals.unshift(newItem);
     return {
-      snapshot: this.getSnapshot(),
+      snapshot: this.getSnapshot(now),
       createdId: id,
       message: `已拦截模拟高危调用 #${id}（${pick.serverSlug}.${pick.toolName}），手机预览已实时同步。`,
     };
@@ -1064,10 +1117,9 @@ export class DemoAdapter {
         decision: "allowed",
         channel: "Secret Scrubber",
         latencyMs: result.latencyMs,
-        argsSha256: computePseudoHash(`scrub:${result.labels.join(",")}:${Date.now()}`).slice(
-          0,
-          20
-        ),
+        argsSha256: computePseudoHash(
+          `scrub:${result.labels.join(",")}:${Date.now()}`
+        ).slice(0, 20),
         leakGuardCount: result.matchCount,
         leakLabels: result.labels,
         detail: `脱敏演练拦截 ${result.matchCount} 处敏感凭证（${result.labels.join(", ")}），已原地打码阻断回流。`,

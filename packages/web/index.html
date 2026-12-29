@@ -11,6 +11,11 @@
           var saved = window.localStorage.getItem("sealdock.theme");
           if (saved === "graphite-dark" || saved === "mono-light") {
             document.documentElement.setAttribute("data-sd-theme", saved);
+          } else if (
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches
+          ) {
+            document.documentElement.setAttribute("data-sd-theme", "graphite-dark");
           }
         } catch (_e) {
           /* ignore storage restrictions */

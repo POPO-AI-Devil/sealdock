@@ -91,6 +91,11 @@ export interface VaultSecret {
   lastUsedLabel: string;
 }
 
+export interface VaultHealthStatus {
+  isolationState: "verified" | "unverified" | "failed";
+  detail?: string;
+}
+
 export interface ScrubSegment {
   text: string;
   redactedLabel?: string;
@@ -171,7 +176,8 @@ export interface AuditRecord {
 }
 
 export interface AuditChainStatus {
-  verified: boolean;
+  state: "verified" | "broken" | "unverified";
+  verified: boolean | null;
   totalRecords: number;
   headHash: string;
   brokenAtSeq?: number;
@@ -204,6 +210,18 @@ export interface TriageSummary {
   enabledChannels: number;
 }
 
+export type SnapshotSectionKey =
+  | "summary"
+  | "approvals"
+  | "secrets"
+  | "discoveredClients"
+  | "policyRules"
+  | "policySettings"
+  | "audits"
+  | "channels";
+
+export type SectionErrors = Partial<Record<SnapshotSectionKey, string>>;
+
 export interface ConsoleSnapshot {
   mode: RuntimeMode;
   daemonHost: string;
@@ -212,11 +230,13 @@ export interface ConsoleSnapshot {
   approvals: ApprovalItem[];
   discoveredClients: DiscoveredClientConfig[];
   secrets: VaultSecret[];
+  vaultHealth: VaultHealthStatus;
   policyRules: PolicyRule[];
   policySettings: PolicyGuardSettings;
   audits: AuditRecord[];
   auditChain: AuditChainStatus;
   channels: NotificationChannel[];
+  sectionErrors: SectionErrors;
 }
 
 export interface NewSecretInput {

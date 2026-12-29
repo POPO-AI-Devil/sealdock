@@ -1,10 +1,12 @@
 import type { ScrubResult, ScrubSegment } from "./types.js";
 
 // Unicode format (BiDi overrides, zero-width, BOM, soft-hyphen), line/paragraph separators,
-// Mongolian vowel separator, variation selectors, and Unicode Tags
+// Mongolian vowel separator, combining grapheme joiner (U+034F), Hangul fillers
+// (U+115F, U+1160, U+3164, U+FFA0), Braille blank (U+2800), variation selectors
+// (U+FE00-U+FE0F, U+E0100-U+E01EF), and Unicode Tags (U+E0000-U+E007F).
 const INVISIBLE_UNICODE_RE =
   // eslint-disable-next-line no-misleading-character-class
-  /[\p{Cf}\p{Zl}\p{Zp}\u{180E}\u{E0000}-\u{E007F}\u{FE00}-\u{FE0F}]/gu;
+  /[\p{Cf}\p{Zl}\p{Zp}\u{034F}\u{115F}\u{1160}\u{180E}\u{2800}\u{3164}\u{FFA0}\u{FE00}-\u{FE0F}\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
 // Control characters excluding \n and \t
 // eslint-disable-next-line no-control-regex
@@ -31,8 +33,9 @@ function formatVisibleEscape(char: string): string {
 
 /**
  * Browser-safe display sanitizer mirroring @sealdock/core sanitizeDisplayText().
- * Visibly escapes ANSI ESC/C1 control characters, Unicode BiDi overrides, and
- * invisible format characters so spoofing attempts cannot hide inside approval cards.
+ * Visibly escapes ANSI ESC/C1 control characters, Unicode BiDi overrides, Hangul
+ * fillers, Braille blanks, variation selectors, and invisible format characters
+ * so spoofing attempts cannot hide inside approval cards or diff views.
  */
 export function sanitizeDisplayText(
   input: string,
@@ -70,6 +73,10 @@ export function sanitizeDisplayText(
   return { text: cleaned, escapedCount, truncated: false };
 }
 
+/**
+ * Masks secret values while limiting exposure on short secrets (< 16 chars expose
+ * at most 2–4 trailing characters and never leak a prefix).
+ */
 export function maskSecretValue(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "••••••••";
@@ -82,13 +89,35 @@ export function maskSecretValue(raw: string): string {
     return `${connMatch[1]}••••••••${connMatch[3]}`;
   }
 
-  if (trimmed.length <= 8) {
+  if (trimmed.length <= 5) {
     return "••••••••";
   }
 
+  if (trimmed.length < 10) {
+    return `••••••••${trimmed.slice(-2)}`;
+  }
+
+  if (trimmed.length < 16) {
+    return `••••••••${trimmed.slice(-4)}`;
+  }
+
   const prefixLen = Math.min(6, Math.max(3, Math.floor(trimmed.length * 0.2)));
-  const suffixLen = 4;
-  return `${trimmed.slice(0, prefixLen)}••••••••••••${trimmed.slice(-suffixLen)}`;
+  return `${trimmed.slice(0, prefixLen)}••••••••••••${trimmed.slice(-4)}`;
+}
+
+/**
+ * Escapes CSV cell values per RFC 4180 while neutralizing Excel/Sheets/WPS
+ * formula injection prefixes (=, +, -, @, TAB, CR).
+ */
+export function escapeCsvCell(val: string | number): string {
+  let s = String(val);
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  if (/[",\n\r]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
 }
 
 interface SecretPattern {
@@ -115,12 +144,13 @@ const SECRET_PATTERNS: SecretPattern[] = [
 interface MatchSpan {
   start: number;
   end: number;
-  label: string;
+  labels: string[];
 }
 
 /**
  * Pure TypeScript secret scrubber returning safe structured React render segments
- * (never HTML strings) so UI rendering cannot introduce XSS.
+ * (never HTML strings). Merges overlapping spans cleanly so partially overlapping
+ * tokens never leak trailing characters.
  */
 export function scrubSecretsToSegments(rawInput: string): ScrubResult {
   const t0 = typeof performance !== "undefined" ? performance.now() : 0;
@@ -137,19 +167,30 @@ export function scrubSecretsToSegments(rawInput: string): ScrubResult {
       spans.push({
         start: m.index,
         end: m.index + m[0].length,
-        label: pattern.label,
+        labels: [pattern.label],
       });
     }
   }
 
   spans.sort((a, b) => a.start - b.start || b.end - a.end);
 
-  // Merge overlapping spans greedily
+  // Merge overlapping spans by extending prev.end so no overlapping secret tail leaks
   const merged: MatchSpan[] = [];
   for (const span of spans) {
     const prev = merged[merged.length - 1];
     if (!prev || span.start >= prev.end) {
-      merged.push(span);
+      merged.push({
+        start: span.start,
+        end: span.end,
+        labels: [...span.labels],
+      });
+    } else {
+      prev.end = Math.max(prev.end, span.end);
+      for (const lbl of span.labels) {
+        if (!prev.labels.includes(lbl)) {
+          prev.labels.push(lbl);
+        }
+      }
     }
   }
 
@@ -161,10 +202,13 @@ export function scrubSecretsToSegments(rawInput: string): ScrubResult {
     if (span.start > cursor) {
       segments.push({ text: sanitized.slice(cursor, span.start) });
     }
-    labelSet.add(span.label);
+    for (const lbl of span.labels) {
+      labelSet.add(lbl);
+    }
+    const displayLabel = span.labels.join("+");
     segments.push({
-      text: `[REDACTED:${span.label}]`,
-      redactedLabel: span.label,
+      text: `[REDACTED:${displayLabel}]`,
+      redactedLabel: displayLabel,
     });
     cursor = span.end;
   }
@@ -191,9 +235,48 @@ export function scrubSecretsToSegments(rawInput: string): ScrubResult {
   };
 }
 
+function isBlockedIpv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return false;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return false;
+    octets.push(n);
+  }
+  const [a, b] = octets as [number, number, number, number];
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 127) return true; // 127.0.0.0/8
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function isBlockedIpv6(host: string): boolean {
+  if (!host.includes(":")) return false;
+  const lower = host.toLowerCase();
+  if (lower === "::" || lower === "::1") return true;
+  if (/^(?:0+:){7}0*1?$/.test(lower)) return true;
+  if (lower.startsWith("::ffff:") || lower.startsWith("0:0:0:0:0:ffff:")) {
+    return true;
+  }
+  // Unique local fc00::/7 (fc.. and fd..)
+  if (/^f[cd][0-9a-f]{0,2}:/i.test(lower)) return true;
+  // Link-local fe80::/10 (fe80..febf)
+  if (/^fe[89ab][0-9a-f]:/i.test(lower)) return true;
+  return false;
+}
+
 /**
- * Validates outbound notification URLs on the client before submitting to backend.
- * Mirrors SSRF HTTPS-only redlines (no http://, no userinfo, no private/loopback host).
+ * Client-side pre-validation for outbound notification URLs.
+ * Strips IPv6 brackets and trailing dots, blocking loopback, unspecified, private,
+ * CGNAT, link-local, IPv4-mapped IPv6, and localhost subdomains. Final enforcement
+ * is performed server-side by DNS-pinned safeNotificationRequest().
  */
 export function validateNotificationEndpointUrl(
   rawUrl: string
@@ -220,20 +303,26 @@ export function validateNotificationEndpointUrl(
       error: "URL 中禁止携带明文用户名或密码（userinfo）。",
     };
   }
-  const host = parsed.hostname.toLowerCase();
+
+  const normalizedHost = parsed.hostname
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase()
+    .replace(/\.+$/, "");
+
   if (
-    host === "localhost" ||
-    host === "127.0.0.1" ||
-    host === "::1" ||
-    host.startsWith("10.") ||
-    host.startsWith("192.168.") ||
-    host.startsWith("169.254.") ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-    host.endsWith(".local")
+    !normalizedHost ||
+    normalizedHost === "localhost" ||
+    normalizedHost.endsWith(".localhost") ||
+    normalizedHost.endsWith(".local") ||
+    /^\d+$/.test(normalizedHost) ||
+    /^0x[0-9a-f]+$/i.test(normalizedHost) ||
+    isBlockedIpv4(normalizedHost) ||
+    isBlockedIpv6(normalizedHost)
   ) {
     return {
       ok: false,
-      error: "SSRF 防护已拦截本机回环或内网私网地址，请使用公网 HTTPS 端点。",
+      error:
+        "客户端预检已拦截本机回环或内网私网地址，请使用公网 HTTPS 端点（最终以服务端 DNS-Pinned SSRF 校验为准）。",
     };
   }
   return { ok: true };

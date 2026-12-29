@@ -2,6 +2,7 @@ import { DemoAdapter } from "./demo-adapter.js";
 import type {
   ApprovalDecision,
   ApprovalItem,
+  AuditChainStatus,
   AuditRecord,
   ConsoleSnapshot,
   DiscoveredClientConfig,
@@ -14,11 +15,15 @@ import type {
   RealtimeEventPayload,
   RuntimeMode,
   ScrubResult,
+  SectionErrors,
+  TriageSummary,
+  VaultHealthStatus,
   VaultSecret,
 } from "./types.js";
 
-const CSRF_COOKIE_NAME = "sealdock_csrf_nonce";
-const CSRF_HEADER_NAME = "x-sealdock-csrf";
+export const CSRF_COOKIE_NAME = "sealdock_csrf_nonce";
+export const CSRF_HEADER_NAME = "x-sealdock-csrf";
+export const MAX_SSE_RECONNECT_ATTEMPTS = 6;
 
 interface ApiEnvelope<T> {
   ok: boolean;
@@ -26,24 +31,89 @@ interface ApiEnvelope<T> {
   error?: { code?: string; message?: string };
 }
 
-function readCookie(name: string): string | null {
-  if (typeof document === "undefined") return null;
-  const pairs = document.cookie.split(";");
+export class HttpRequestError extends Error {
+  public readonly status: number;
+  public readonly isNetworkError: boolean;
+  public readonly isTimeout: boolean;
+
+  constructor(
+    status: number,
+    message: string,
+    opts: { isNetworkError?: boolean; isTimeout?: boolean } = {}
+  ) {
+    super(message);
+    this.name = "HttpRequestError";
+    this.status = status;
+    this.isNetworkError = Boolean(opts.isNetworkError);
+    this.isTimeout = Boolean(opts.isTimeout);
+  }
+}
+
+export function readCookie(
+  name: string,
+  cookieSource?: string
+): string | null {
+  const raw =
+    cookieSource !== undefined
+      ? cookieSource
+      : typeof document !== "undefined"
+        ? document.cookie
+        : "";
+  if (!raw) return null;
+  const pairs = raw.split(";");
   for (const part of pairs) {
     const trimmed = part.trim();
     if (trimmed.startsWith(`${name}=`)) {
-      return decodeURIComponent(trimmed.slice(name.length + 1));
+      const value = trimmed.slice(name.length + 1);
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return null;
+      }
     }
   }
   return null;
 }
 
-function isDemoRequestedByEnvOrQuery(): boolean {
-  if (import.meta.env?.VITE_DEMO_MODE === "1") {
+export interface DemoEnvOptions {
+  isDev?: boolean;
+  viteDemoMode?: string;
+  search?: string;
+}
+
+export function isDemoFallbackAllowed(opts: DemoEnvOptions = {}): boolean {
+  const isDev =
+    opts.isDev !== undefined ? opts.isDev : Boolean(import.meta.env?.DEV);
+  const viteDemo =
+    opts.viteDemoMode !== undefined
+      ? opts.viteDemoMode
+      : import.meta.env?.VITE_DEMO_MODE;
+  return isDev || viteDemo === "1";
+}
+
+/**
+ * Only recognizes `?demo=1` / `?mode=demo` in dev or explicit VITE_DEMO_MODE=1 builds
+ * so production consoles cannot be tricked into displaying mock data via phishing links.
+ */
+export function isDemoRequestedByEnvOrQuery(opts: DemoEnvOptions = {}): boolean {
+  const viteDemo =
+    opts.viteDemoMode !== undefined
+      ? opts.viteDemoMode
+      : import.meta.env?.VITE_DEMO_MODE;
+  if (viteDemo === "1") {
     return true;
   }
-  if (typeof window !== "undefined") {
-    const params = new URLSearchParams(window.location.search);
+  if (!isDemoFallbackAllowed(opts)) {
+    return false;
+  }
+  const search =
+    opts.search !== undefined
+      ? opts.search
+      : typeof window !== "undefined"
+        ? window.location.search
+        : "";
+  if (search) {
+    const params = new URLSearchParams(search);
     if (params.get("demo") === "1" || params.get("mode") === "demo") {
       return true;
     }
@@ -51,20 +121,71 @@ function isDemoRequestedByEnvOrQuery(): boolean {
   return false;
 }
 
+export type SseConnectionState =
+  | "demo"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "unauthorized"
+  | "paused";
+
 export interface ConnectionInfo {
   mode: RuntimeMode;
   fallbackNotice: string | null;
-  sseState: "demo" | "connecting" | "connected" | "reconnecting";
+  sseState: SseConnectionState;
+}
+
+export type BootstrapResult =
+  | {
+      ok: true;
+      snapshot: ConsoleSnapshot;
+      info: ConnectionInfo;
+    }
+  | {
+      ok: false;
+      errorKind: "unauthorized" | "error";
+      errorMessage: string;
+      info: ConnectionInfo;
+    };
+
+export interface SealdockClientOptions {
+  env?: DemoEnvOptions;
+  fetchImpl?: typeof fetch;
+  eventSourceCtor?: typeof EventSource;
+  cookieGetter?: () => string;
+  setTimeoutFn?: (fn: () => void, ms: number) => number;
+  clearTimeoutFn?: (id: number) => void;
 }
 
 export class SealdockApiClient {
   private demo = new DemoAdapter();
-  private mode: RuntimeMode = "demo";
+  private mode: RuntimeMode = "local";
   private csrfToken: string | null = null;
   private fallbackNotice: string | null = null;
   private eventSource: EventSource | null = null;
   private reconnectTimer: number | null = null;
   private reconnectAttempt = 0;
+  private envOpts: DemoEnvOptions;
+  private fetchImpl: typeof fetch;
+  private eventSourceCtor: typeof EventSource | undefined;
+  private cookieGetter?: () => string;
+  private setTimeoutFn: (fn: () => void, ms: number) => number;
+  private clearTimeoutFn: (id: number) => void;
+
+  constructor(options: SealdockClientOptions = {}) {
+    this.envOpts = options.env ?? {};
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.eventSourceCtor =
+      options.eventSourceCtor ??
+      (typeof EventSource !== "undefined" ? EventSource : undefined);
+    this.cookieGetter = options.cookieGetter;
+    this.setTimeoutFn =
+      options.setTimeoutFn ??
+      ((fn, ms) => globalThis.setTimeout(fn, ms) as unknown as number);
+    this.clearTimeoutFn =
+      options.clearTimeoutFn ??
+      ((id) => globalThis.clearTimeout(id as unknown as ReturnType<typeof setTimeout>));
+  }
 
   public getMode(): RuntimeMode {
     return this.mode;
@@ -74,66 +195,103 @@ export class SealdockApiClient {
     return this.fallbackNotice;
   }
 
-  private async fetchJson<T>(
-    path: string,
-    init: RequestInit = {}
-  ): Promise<T> {
+  private getCsrfToken(): string | null {
+    if (this.csrfToken) return this.csrfToken;
+    return readCookie(
+      CSRF_COOKIE_NAME,
+      this.cookieGetter ? this.cookieGetter() : undefined
+    );
+  }
+
+  public async fetchJson<T>(path: string, init: RequestInit = {}): Promise<T> {
     const method = (init.method ?? "GET").toUpperCase();
     const headers = new Headers(init.headers);
     headers.set("Accept", "application/json");
     if (init.body !== undefined && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
+
     if (method !== "GET" && method !== "HEAD") {
-      const token = this.csrfToken ?? readCookie(CSRF_COOKIE_NAME);
-      if (token) {
-        headers.set(CSRF_HEADER_NAME, token);
+      const token = this.getCsrfToken();
+      if (!token) {
+        throw new HttpRequestError(
+          401,
+          "会话未初始化（缺少 CSRF 令牌），请刷新页面或重新配对。"
+        );
       }
+      headers.set(CSRF_HEADER_NAME, token);
     }
 
-    const res = await fetch(path, {
-      ...init,
-      method,
-      headers,
-      credentials: "same-origin",
-    });
+    let res: Response;
+    try {
+      res = await this.fetchImpl(path, {
+        ...init,
+        method,
+        headers,
+        credentials: "same-origin",
+      });
+    } catch (err) {
+      const isTimeout =
+        err instanceof DOMException && err.name === "AbortError";
+      throw new HttpRequestError(
+        0,
+        isTimeout ? "请求守护进程超时，请检查本地服务状态。" : "无法连接到本地守护进程。",
+        { isNetworkError: !isTimeout, isTimeout }
+      );
+    }
 
-    const json = (await res.json()) as ApiEnvelope<T> | T;
+    const text = await res.text();
+
+    if (res.status === 204 || text.trim() === "") {
+      if (!res.ok) {
+        throw new HttpRequestError(res.status, `HTTP ${res.status}`);
+      }
+      return undefined as T;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      if (!res.ok) {
+        throw new HttpRequestError(res.status, `HTTP ${res.status}`);
+      }
+      throw new HttpRequestError(res.status, "服务端返回了无法解析的非 JSON 响应。");
+    }
+
     if (!res.ok) {
       const msg =
-        typeof json === "object" &&
-        json !== null &&
-        "error" in json &&
-        json.error?.message
-          ? json.error.message
+        typeof parsed === "object" &&
+        parsed !== null &&
+        "error" in parsed &&
+        typeof (parsed as ApiEnvelope<T>).error?.message === "string"
+          ? (parsed as ApiEnvelope<T>).error!.message!
           : `HTTP ${res.status}`;
-      throw new Error(msg);
+      throw new HttpRequestError(res.status, msg);
     }
 
     if (
-      typeof json === "object" &&
-      json !== null &&
-      "ok" in json &&
-      typeof (json as ApiEnvelope<T>).ok === "boolean"
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "ok" in parsed &&
+      typeof (parsed as ApiEnvelope<T>).ok === "boolean"
     ) {
-      const env = json as ApiEnvelope<T>;
+      const env = parsed as ApiEnvelope<T>;
       if (!env.ok) {
-        throw new Error(env.error?.message ?? "请求失败");
+        throw new HttpRequestError(res.status, env.error?.message ?? "请求失败");
       }
       return env.data as T;
     }
 
-    return json as T;
+    return parsed as T;
   }
 
-  public async bootstrap(): Promise<{
-    snapshot: ConsoleSnapshot;
-    info: ConnectionInfo;
-  }> {
-    if (isDemoRequestedByEnvOrQuery()) {
+  public async bootstrap(): Promise<BootstrapResult> {
+    if (isDemoRequestedByEnvOrQuery(this.envOpts)) {
       this.mode = "demo";
       this.fallbackNotice = null;
       return {
+        ok: true,
         snapshot: this.demo.getSnapshot(),
         info: { mode: "demo", fallbackNotice: null, sseState: "demo" },
       };
@@ -141,13 +299,21 @@ export class SealdockApiClient {
 
     try {
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 2200);
-      const status = await this.fetchJson<{
+      const timeoutId = this.setTimeoutFn(() => controller.abort(), 2200);
+      let status: {
         mode?: RuntimeMode;
         csrfToken?: string;
         daemonHost?: string;
-      }>("/api/status", { signal: controller.signal });
-      window.clearTimeout(timeoutId);
+      };
+      try {
+        status = await this.fetchJson<{
+          mode?: RuntimeMode;
+          csrfToken?: string;
+          daemonHost?: string;
+        }>("/api/status", { signal: controller.signal });
+      } finally {
+        this.clearTimeoutFn(timeoutId);
+      }
 
       if (status.csrfToken) {
         this.csrfToken = status.csrfToken;
@@ -157,6 +323,7 @@ export class SealdockApiClient {
         this.mode = "demo";
         this.fallbackNotice = null;
         return {
+          ok: true,
           snapshot: this.demo.getSnapshot(),
           info: { mode: "demo", fallbackNotice: null, sseState: "demo" },
         };
@@ -166,6 +333,7 @@ export class SealdockApiClient {
       this.fallbackNotice = null;
       const snapshot = await this.fetchLiveSnapshot(status.daemonHost);
       return {
+        ok: true,
         snapshot,
         info: {
           mode: this.mode,
@@ -173,17 +341,72 @@ export class SealdockApiClient {
           sseState: "connecting",
         },
       };
-    } catch {
-      this.mode = "demo";
-      this.fallbackNotice =
-        "未检测到同源 Sealdock 守护进程，已自动切换至高保真 DEMO 交互沙盒。";
+    } catch (err) {
+      const httpErr =
+        err instanceof HttpRequestError
+          ? err
+          : new HttpRequestError(0, err instanceof Error ? err.message : "连接失败");
+
+      // Fail-Closed: 401/403 NEVER falls back to demo
+      if (httpErr.status === 401 || httpErr.status === 403) {
+        this.mode = "local";
+        return {
+          ok: false,
+          errorKind: "unauthorized",
+          errorMessage:
+            "会话已失效或未通过认证（HTTP 401/403），请重新登录或重新配对本地守护进程。",
+          info: {
+            mode: "local",
+            fallbackNotice: null,
+            sseState: "unauthorized",
+          },
+        };
+      }
+
+      // Only allow fallback to Demo sandbox on network error / 404 when DEV or VITE_DEMO_MODE=1
+      const canFallbackToDemo =
+        isDemoFallbackAllowed(this.envOpts) &&
+        (httpErr.isNetworkError || httpErr.status === 404);
+
+      if (canFallbackToDemo) {
+        this.mode = "demo";
+        this.fallbackNotice =
+          "开发预览环境未检测到同源 Sealdock 守护进程，已切换至 DEMO 交互沙盒。";
+        return {
+          ok: true,
+          snapshot: this.demo.getSnapshot(),
+          info: {
+            mode: "demo",
+            fallbackNotice: this.fallbackNotice,
+            sseState: "demo",
+          },
+        };
+      }
+
+      this.mode = "local";
       return {
-        snapshot: this.demo.getSnapshot(),
+        ok: false,
+        errorKind: "error",
+        errorMessage: `守护进程状态校验失败（${httpErr.message}），已按 Fail-Closed 阻止回退到模拟数据。`,
         info: {
-          mode: "demo",
-          fallbackNotice: this.fallbackNotice,
-          sseState: "demo",
+          mode: "local",
+          fallbackNotice: null,
+          sseState: "paused",
         },
+      };
+    }
+  }
+
+  private async safeFetch<T>(
+    url: string
+  ): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
+    try {
+      const data = await this.fetchJson<T>(url);
+      return { ok: true, data };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "接口加载失败",
       };
     }
   }
@@ -191,79 +414,152 @@ export class SealdockApiClient {
   private async fetchLiveSnapshot(
     daemonHost?: string
   ): Promise<ConsoleSnapshot> {
-    // Hydrate from real backend endpoints, gracefully falling back to empty arrays
-    // for any endpoint not yet enabled on a partial server build
-    const base = this.demo.getSnapshot();
-    const safeGet = async <T,>(url: string, fallback: T): Promise<T> => {
-      try {
-        return await this.fetchJson<T>(url);
-      } catch {
-        return fallback;
-      }
-    };
-
     const [
-      summary,
-      approvals,
-      secrets,
-      discoveredClients,
-      policyRules,
-      policySettings,
-      audits,
-      channels,
+      summaryRes,
+      approvalsRes,
+      secretsRes,
+      clientsRes,
+      policyRulesRes,
+      policySettingsRes,
+      auditsRes,
+      auditVerifyRes,
+      vaultHealthRes,
+      channelsRes,
     ] = await Promise.all([
-      safeGet("/api/summary", base.summary),
-      safeGet<ApprovalItem[]>("/api/approvals", []),
-      safeGet<VaultSecret[]>("/api/vault/secrets", []),
-      safeGet<DiscoveredClientConfig[]>("/api/vault/discover", []),
-      safeGet<PolicyRule[]>("/api/policies", []),
-      safeGet("/api/policies/settings", base.policySettings),
-      safeGet<AuditRecord[]>("/api/audit", []),
-      safeGet<NotificationChannel[]>("/api/channels", []),
+      this.safeFetch<TriageSummary>("/api/summary"),
+      this.safeFetch<ApprovalItem[]>("/api/approvals"),
+      this.safeFetch<VaultSecret[]>("/api/vault/secrets"),
+      this.safeFetch<DiscoveredClientConfig[]>("/api/vault/discover"),
+      this.safeFetch<PolicyRule[]>("/api/policies"),
+      this.safeFetch<PolicyGuardSettings>("/api/policies/settings"),
+      this.safeFetch<AuditRecord[]>("/api/audit"),
+      this.safeFetch<Partial<AuditChainStatus>>("/api/audit/verify"),
+      this.safeFetch<VaultHealthStatus>("/api/vault/health"),
+      this.safeFetch<NotificationChannel[]>("/api/channels"),
     ]);
+
+    const sectionErrors: SectionErrors = {};
+    if (!summaryRes.ok) sectionErrors.summary = summaryRes.error;
+    if (!approvalsRes.ok) sectionErrors.approvals = approvalsRes.error;
+    if (!secretsRes.ok) sectionErrors.secrets = secretsRes.error;
+    if (!clientsRes.ok) sectionErrors.discoveredClients = clientsRes.error;
+    if (!policyRulesRes.ok) sectionErrors.policyRules = policyRulesRes.error;
+    if (!policySettingsRes.ok)
+      sectionErrors.policySettings = policySettingsRes.error;
+    if (!auditsRes.ok) sectionErrors.audits = auditsRes.error;
+    if (!channelsRes.ok) sectionErrors.channels = channelsRes.error;
+
+    const approvals = approvalsRes.ok ? approvalsRes.data : [];
+    const secrets = secretsRes.ok ? secretsRes.data : [];
+    const discoveredClients = clientsRes.ok ? clientsRes.data : [];
+    const policyRules = policyRulesRes.ok ? policyRulesRes.data : [];
+    const audits = auditsRes.ok ? auditsRes.data : [];
+    const channels = channelsRes.ok ? channelsRes.data : [];
+
+    const summary: TriageSummary = summaryRes.ok
+      ? { ...summaryRes.data, mode: this.mode }
+      : {
+          mode: this.mode,
+          killSwitchActive: false,
+          pendingApprovals: approvals.filter((a) => a.status === "pending")
+            .length,
+          activeServers: 0,
+          vaultSecretCount: secrets.length,
+          openCircuitBreakers: 0,
+          leakGuardBlocked24h: 0,
+          totalCalls24h: 0,
+          enabledChannels: channels.filter((c) => c.enabled).length,
+        };
+
+    const policySettings: PolicyGuardSettings = policySettingsRes.ok
+      ? policySettingsRes.data
+      : {
+          defaultUnknownToolAction: "deny",
+          schemaPinningEnabled: true,
+          breakerMaxWritesPerMinute: 5,
+          breakers: [],
+          drifts: [],
+        };
+
+    // Never default auditChain.verified to true when backend verification is unavailable
+    let auditChain: AuditChainStatus;
+    if (auditVerifyRes.ok && typeof auditVerifyRes.data.verified === "boolean") {
+      auditChain = {
+        state: auditVerifyRes.data.verified ? "verified" : "broken",
+        verified: auditVerifyRes.data.verified,
+        totalRecords: auditVerifyRes.data.totalRecords ?? audits.length,
+        headHash:
+          auditVerifyRes.data.headHash ??
+          audits[0]?.recordHash ??
+          "0".repeat(64),
+        brokenAtSeq: auditVerifyRes.data.brokenAtSeq,
+      };
+    } else {
+      auditChain = {
+        state: "unverified",
+        verified: null,
+        totalRecords: audits.length,
+        headHash: audits[0]?.recordHash ?? "—",
+      };
+    }
+
+    const vaultHealth: VaultHealthStatus = vaultHealthRes.ok
+      ? vaultHealthRes.data
+      : {
+          isolationState: "unverified",
+          detail: "等待后端返回物理隔离健康检查结果",
+        };
+
+    const resolvedHost =
+      daemonHost ??
+      (typeof window !== "undefined" ? window.location.host : "127.0.0.1:4790");
 
     return {
       mode: this.mode,
-      daemonHost: daemonHost ?? window.location.host,
+      daemonHost: resolvedHost,
       killSwitchActive: summary.killSwitchActive,
-      summary: { ...summary, mode: this.mode },
+      summary,
       approvals,
       discoveredClients,
       secrets,
+      vaultHealth,
       policyRules,
       policySettings,
       audits,
-      auditChain: {
-        verified: true,
-        totalRecords: audits.length,
-        headHash: audits[0]?.recordHash ?? "0".repeat(64),
-      },
+      auditChain,
       channels,
+      sectionErrors,
     };
   }
 
   public subscribeEvents(
     onEvent: (ev: RealtimeEventPayload) => void,
-    onStateChange: (
-      state: "demo" | "connecting" | "connected" | "reconnecting"
-    ) => void
+    onStateChange: (state: SseConnectionState) => void,
+    onResync?: () => void
   ): () => void {
-    if (this.mode === "demo" || typeof EventSource === "undefined") {
+    if (this.mode === "demo" || !this.eventSourceCtor) {
       onStateChange("demo");
       return () => {};
     }
 
     let closed = false;
+    this.reconnectAttempt = 0;
 
     const connect = () => {
-      if (closed) return;
+      if (closed || !this.eventSourceCtor) return;
       onStateChange(this.reconnectAttempt === 0 ? "connecting" : "reconnecting");
-      const es = new EventSource("/api/events", { withCredentials: true });
+      const es = new this.eventSourceCtor("/api/events", {
+        withCredentials: true,
+      });
       this.eventSource = es;
 
       es.onopen = () => {
+        const wasReconnect = this.reconnectAttempt > 0;
         this.reconnectAttempt = 0;
         onStateChange("connected");
+        if (wasReconnect && onResync) {
+          onResync();
+        }
       };
 
       es.onmessage = (msg) => {
@@ -281,10 +577,35 @@ export class SealdockApiClient {
         es.close();
         this.eventSource = null;
         if (closed) return;
-        onStateChange("reconnecting");
-        const delayMs = Math.min(30_000, 1000 * 2 ** this.reconnectAttempt);
-        this.reconnectAttempt += 1;
-        this.reconnectTimer = window.setTimeout(connect, delayMs);
+
+        void (async () => {
+          // Probe /api/status to detect 401/403 auth expiry and halt reconnect loop
+          try {
+            const probe = await this.fetchImpl("/api/status", {
+              method: "GET",
+              credentials: "same-origin",
+              headers: { Accept: "application/json" },
+            });
+            if (closed) return;
+            if (probe.status === 401 || probe.status === 403) {
+              closed = true;
+              onStateChange("unauthorized");
+              return;
+            }
+          } catch {
+            if (closed) return;
+          }
+
+          if (this.reconnectAttempt >= MAX_SSE_RECONNECT_ATTEMPTS) {
+            onStateChange("paused");
+            return;
+          }
+
+          onStateChange("reconnecting");
+          const delayMs = Math.min(30_000, 1000 * 2 ** this.reconnectAttempt);
+          this.reconnectAttempt += 1;
+          this.reconnectTimer = this.setTimeoutFn(connect, delayMs);
+        })();
       };
     };
 
@@ -293,7 +614,7 @@ export class SealdockApiClient {
     return () => {
       closed = true;
       if (this.reconnectTimer !== null) {
-        window.clearTimeout(this.reconnectTimer);
+        this.clearTimeoutFn(this.reconnectTimer);
         this.reconnectTimer = null;
       }
       if (this.eventSource) {
@@ -321,17 +642,21 @@ export class SealdockApiClient {
     return this.fetchLiveSnapshot();
   }
 
+  /**
+   * In live mode, NEVER sends a client-forged `channel` field; the backend derives
+   * the authoritative approval channel from the authenticated session context.
+   */
   public async decideApproval(
     id: string,
     decision: ApprovalDecision,
-    channelLabel = "Web 控制台"
+    demoChannelLabel = "Web 控制台"
   ): Promise<{ snapshot: ConsoleSnapshot; message: string }> {
     if (this.mode === "demo") {
-      return this.demo.decideApproval(id, decision, channelLabel);
+      return this.demo.decideApproval(id, decision, demoChannelLabel);
     }
     await this.fetchJson(`/api/approvals/${encodeURIComponent(id)}/decide`, {
       method: "POST",
-      body: JSON.stringify({ decision, channel: channelLabel }),
+      body: JSON.stringify({ decision }),
     });
     const snapshot = await this.fetchLiveSnapshot();
     return { snapshot, message: `已提交审批决定（${decision}）。` };
@@ -434,15 +759,11 @@ export class SealdockApiClient {
     if (this.mode === "demo") {
       return this.demo.runScrubDrill(rawText);
     }
-    try {
-      const res = await this.fetchJson<ScrubResult>("/api/vault/scrub-test", {
-        method: "POST",
-        body: JSON.stringify({ payload: rawText }),
-      });
-      return { result: res, snapshot: await this.fetchLiveSnapshot() };
-    } catch {
-      return this.demo.runScrubDrill(rawText);
-    }
+    const res = await this.fetchJson<ScrubResult>("/api/vault/scrub-test", {
+      method: "POST",
+      body: JSON.stringify({ payload: rawText }),
+    });
+    return { result: res, snapshot: await this.fetchLiveSnapshot() };
   }
 
   public async updatePolicyAction(
@@ -535,7 +856,7 @@ export class SealdockApiClient {
     });
     return {
       snapshot: await this.fetchLiveSnapshot(),
-      message: `渠道状态已更新。`,
+      message: "渠道状态已更新。",
     };
   }
 
